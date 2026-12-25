@@ -463,6 +463,16 @@ fn resolve_optional_repo(explicit: Option<PathBuf>) -> Option<PathBuf> {
     explicit.or_else(|| std::env::current_dir().ok())
 }
 
+/// Opens an existing vault or lazily bootstraps a fresh one via [`Vault::init`],
+/// preserving all `0o700`/`0o600` Unix permissions and symlink guards.
+fn open_or_bootstrap_vault(root: PathBuf) -> Result<Vault> {
+    if root.join(".latch").join("config.toml").exists() {
+        Vault::open(root)
+    } else {
+        Vault::init(root, None)
+    }
+}
+
 macro_rules! print_json {
     ($value:expr) => {{
         let rendered = serde_json::to_string_pretty($value)?;
@@ -522,11 +532,6 @@ fn cmd_init(vault_override: Option<&Path>, args: &InitArgs) -> Result<ExitCode> 
 }
 
 fn cmd_connect(vault_override: Option<&Path>, args: ConnectArgs) -> Result<ExitCode> {
-    let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::open(root)?;
-    let mut env = OsEnv::from_host()?;
-    let bin = current_binary_path();
-
     let use_all =
         args.targets.is_empty() || args.targets.iter().any(|t| t.eq_ignore_ascii_case("all"));
 
@@ -536,6 +541,11 @@ fn cmd_connect(vault_override: Option<&Path>, args: ConnectArgs) -> Result<ExitC
             targets.push(HarnessId::from_str(raw)?);
         }
     }
+
+    let root = vault::resolve_vault_root(vault_override)?;
+    let vault = open_or_bootstrap_vault(root)?;
+    let mut env = OsEnv::from_host()?;
+    let bin = current_binary_path();
 
     if let Some(config_dir) = args.config_dir {
         apply_config_dir_override(&mut env, &targets, &config_dir);
@@ -603,7 +613,7 @@ fn apply_config_dir_override(env: &mut OsEnv, targets: &[HarnessId], config_dir:
 
 fn cmd_context(vault_override: Option<&Path>, args: ContextArgs) -> Result<ExitCode> {
     let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::open(root)?;
+    let vault = open_or_bootstrap_vault(root)?;
     let repo_dir = resolve_optional_repo(args.repo);
     let bundle = vault.context(repo_dir.as_deref(), args.max_tokens)?;
 
@@ -620,10 +630,6 @@ fn cmd_context(vault_override: Option<&Path>, args: ContextArgs) -> Result<ExitC
 }
 
 fn cmd_recall(vault_override: Option<&Path>, args: RecallArgs) -> Result<ExitCode> {
-    let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::open(root)?;
-    let repo_dir = resolve_optional_repo(args.repo);
-
     let scope = match args.scope.trim().to_ascii_lowercase().as_str() {
         "all" => None,
         "global" => Some(Scope::Global),
@@ -639,6 +645,10 @@ fn cmd_recall(vault_override: Option<&Path>, args: RecallArgs) -> Result<ExitCod
     for raw in &args.lanes {
         lanes.push(Lane::from_cli_alias(raw)?);
     }
+
+    let root = vault::resolve_vault_root(vault_override)?;
+    let vault = open_or_bootstrap_vault(root)?;
+    let repo_dir = resolve_optional_repo(args.repo);
 
     let query = RecallQuery {
         query: args.query,
@@ -884,9 +894,6 @@ fn validate_supersede_target(
 }
 
 fn cmd_save(vault_override: Option<&Path>, args: SaveArgs) -> Result<ExitCode> {
-    let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::open(root)?;
-
     let (lane, default_kind) = parse_lane_and_default_kind(&args.lane)?;
     let kind = match args.kind {
         Some(raw) => EntryKind::from_str(&raw)?,
@@ -901,6 +908,8 @@ fn cmd_save(vault_override: Option<&Path>, args: SaveArgs) -> Result<ExitCode> {
     }
 
     let (scope, repo_dir) = resolve_save_scope(args.scope.as_deref(), args.repo, kind)?;
+    let root = vault::resolve_vault_root(vault_override)?;
+    let vault = open_or_bootstrap_vault(root)?;
     if let Some(ref old_id) = args.supersedes {
         validate_supersede_target(&vault, old_id, scope, repo_dir.as_deref())?;
     }
@@ -1167,7 +1176,7 @@ fn cmd_invalidate(vault_override: Option<&Path>, args: InvalidateArgs) -> Result
 
 fn cmd_status(vault_override: Option<&Path>, args: StatusArgs) -> Result<ExitCode> {
     let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::open(root)?;
+    let vault = open_or_bootstrap_vault(root)?;
     let repo_dir = resolve_optional_repo(args.repo);
     let status = vault.status(repo_dir.as_deref())?;
 
@@ -1478,7 +1487,7 @@ fn cmd_doctor(vault_override: Option<&Path>, args: DoctorArgs) -> Result<ExitCod
 
 fn cmd_open(vault_override: Option<&Path>) -> Result<ExitCode> {
     let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::open(root)?;
+    let vault = open_or_bootstrap_vault(root)?;
     let path = vault.root();
 
     let no_open = std::env::var("MEMOLATCH_NO_OPEN")

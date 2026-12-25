@@ -6,7 +6,7 @@ No LLM inside. No API keys asked. No MCP server. No cloud account. No Docker. No
 
 **100% open source under the MIT License.**
 
-Install MemoLatch once on macOS, Linux, or Windows. Every coding agent on your machine (Claude Code, Codex CLI, Antigravity, OpenCode, Grok Build / Cursor, Copilot CLI, Windsurf, Devin CLI, Kalki, and future agents that follow the Agent Skills standard) shares one human-readable Markdown vault, both inside individual repositories and globally across all your projects.
+Install MemoLatch once on macOS, Linux, or Windows. Every coding agent on your machine (Claude Code, Codex CLI, Antigravity, OpenCode, T3 Code, Grok Build / Cursor, Copilot CLI, Windsurf, Devin CLI, Kalki, and future agents that follow the Agent Skills standard) shares one human-readable Markdown vault, both inside individual repositories and globally across all your projects.
 
 ---
 
@@ -33,6 +33,24 @@ MemoLatch draws a clean line between **storage/verification** and **intelligence
   2. **Lane B (Human Preferences & Decisions):** Rules you state in chat or edit in Obsidian. Admitted immediately with zero friction and tracked cleanly with explicit `SUPERSEDES` history when you change your mind.
   3. **Lane C (Agent Observations):** Discoveries an agent makes on its own during a session. Shared immediately across all your other agents as clearly labeled `[advisory]` notes ("verify against live code") so they never blindly override your repository, and promoted to durable lessons only after cross-session confirmation or passing checks.
 - **Deterministic write safety built in.** A fast local Rust sanitizer (`< 2 ms`) scans every write before it enters the vault, stripping accidental secrets/API keys and blocking prompt-injection and Unicode smuggling patterns. Raw transcripts stay isolated in `inbox/` and are never dumped blindly into prompts; agents inspect raw evidence on demand via `ref_id`.
+
+---
+
+## How MemoLatch Saves Your Context Window
+
+- **Zero MCP schema tax:** MCP memory servers inject 30 to 40 tool definitions into every prompt (~4k to 8k tokens spent on every turn before real work begins). MemoLatch exposes a native CLI and a compact 65-line `SKILL.md` (`< 4 KB`), keeping startup prompt overhead minimal.
+- **Progressive Disclosure (`L0 -> L1 -> L2`) that preserves prompt caching:**
+  - **L0 / L1 (Always-on, compact brief):** Session start injects a deterministic, token-budgeted brief built from `INDEX.md`, global rules, and `projects/<repo>/OVERVIEW.md` (capped at `1,500` tokens by default). Because the brief is deterministic and does not churn on every turn, your LLM prompt cache stays hot.
+  - **L2 (On-demand surgical recall):** Full facts, decisions, and raw receipts in `inbox/` stay off-context until the agent calls `memolatch recall "<query>"` or `memolatch read-ref <ref_id>`, pulling only the top matching entries.
+- **Zero stale-context waste:** Deterministic `FRESH` / `STALE` / `EXPIRED` checks and `SUPERSEDES` lineage keep outdated assumptions from burning context tokens or misleading edits on refactored code.
+
+## Lightweight Ontology, Chunking & BM25/FTS5 Retrieval
+
+Plain Markdown is easy for humans to read, and a small deterministic index makes it fast for agents to query at scale without a vector database or graph server:
+
+- **3-Lane Typed Local Ontology:** Every note carries YAML frontmatter and structured metadata encoding its **Trust Lane** (`Lane A` facts, `Lane B` human decisions and preferences, `Lane C` advisories and confirmed lessons), **Scope** (`global` vs. `project` keyed by `.git` `commonDir`), **Anchors** (BLAKE3-hashed file paths, git commits, symbols, and `[[wikilinks]]`), and **Bi-temporal Lineage** (`SUPERSEDES` and `DERIVED_FROM` edges in SQLite) so agents know *what replaced what* and *why*.
+- **Entry- and Heading-Aware Markdown Chunking:** Vault files are parsed deterministically by structured entry blocks (`<!-- ml:entry ... -->`) and human-authored `### Heading` sections, preserving YAML frontmatter, tags, file anchors, and `ref_id` pointers rather than slicing text at arbitrary token boundaries.
+- **Bundled SQLite FTS5 / BM25 Retrieval:** Entries are indexed locally in bundled SQLite FTS5 with weighted BM25 ranking across title, body, tags, and anchors (safely quoting code symbols like `src/auth.rs` or `foo::bar`), combined with deterministic multipliers for trust lane, `FRESH` vs. `STALE` state, active-project scope match, and usefulness hits. Queries finish in `< 5 ms` with `0 MB` idle RAM and zero embedding model downloads.
 
 ---
 
@@ -102,6 +120,8 @@ memolatch info [--json]                    # Print binary/schema version, invari
 memolatch uninstall                        # Cleanly remove hooks and skill files (never deletes vault)
 ```
 
+*Everyday commands (`connect`, `context`, `recall`, `save`, `status`, `open`) lazily bootstrap `~/.memolatch/` on first run. Run `memolatch init` whenever you want to set up the vault, universal skill, and all detected harnesses in one step.*
+
 #### 2. Native Lifecycle Hook Endpoints (Stdin JSON -> Stdout JSON)
 ```text
 memolatch hook session-start  --harness <id> # Emits stable L0/L1 context + <3ms auto-adopt check
@@ -129,7 +149,7 @@ memolatch hook pre-compact    --harness <id> # Re-arms session context across co
 You install MemoLatch **once** on your computer. You do not configure per-project servers, edit JSON files by hand, or re-wire tools when switching repositories.
 
 ### Option A: Paste One Prompt Into Any Coding Agent (Recommended)
-Open whichever coding agent you already use (Claude Code, Codex, Antigravity, OpenCode, Grok Build / Cursor, Copilot CLI, or Windsurf) on macOS, Linux, or Windows, and paste:
+Open whichever coding agent you already use (Claude Code, Codex, Antigravity, OpenCode, T3 Code, Grok Build / Cursor, Copilot CLI, or Windsurf) on macOS, Linux, or Windows, and paste:
 
 ```text
 Set up MemoLatch (https://github.com/KalarisLabs/memolatch) locally on my computer.
@@ -151,7 +171,7 @@ irm https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.ps1 | i
 
 ### How It Works Day to Day After Setup
 1. **Works inside every project automatically.** Open any git repo or brand-new folder. Your agent reads the compact L0/L1 context from `~/.memolatch/global/` + `~/.memolatch/projects/<this-repo>/`.
-2. **Switch agents mid-task with zero friction.** Close Claude Code, open Codex or OpenCode in the same repo, and keep going. Decisions, test commands, and `[advisory]` findings from 30 seconds ago are already loaded.
+2. **Switch agents mid-task with zero friction.** Close Claude Code, open Codex, OpenCode, or T3 Code in the same repo, and keep going. Decisions, test commands, and `[advisory]` findings from 30 seconds ago are already loaded.
 3. **Works across all projects universally.** Your global coding preferences and confirmed lessons in `global/` travel with you into every repository on the machine.
 4. **Catches up new agents automatically.** Because MemoLatch installs the open `~/.agents/skills/memolatch/SKILL.md` standard and performs a `< 3 ms` check for newly installed agent directories during normal runs (`auto_adopt`), newly installed agents pick up the vault automatically.
 5. **Inspect and own everything in Obsidian.** Open `~/.memolatch` in Obsidian anytime to browse your project graph, edit a decision, or prune stale notes.
@@ -163,7 +183,7 @@ irm https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.ps1 | i
 | Tier | Integration Mechanism | Agents Covered | macOS | Linux | Windows (Native) |
 | :--- | :--- | :--- | :---: | :---: | :---: |
 | **Tier 1: Full Native Hooks + Skill** | Native lifecycle hooks (`< 5 ms` Rust CLI) + universal skill + zero MCP | Claude Code, Codex CLI, Antigravity (`agy`), Grok Build / Cursor CLI, GitHub Copilot CLI, Devin CLI, Qwen Code, Factory Droid | Yes | Yes | Yes (native `.exe`, no WSL/bash needed) |
-| **Tier 2: Universal Open Standard & Policy** | `~/.agents/skills/memolatch/SKILL.md` + global rules block (or Kalki deny-first `policy.toml`) + `memolatch` on `PATH` | OpenCode, Kalki, Windsurf / Devin Desktop, Cline, Roo Code, DeepSeek Harness (`dsh`), Pi (`oh-my-pi` via `RULES.md`), Goose, Amp, JetBrains Junie, and **future Agent Skills compliant harnesses** | Yes | Yes | Yes (real file copies, no admin symlinks) |
+| **Tier 2: Universal Open Standard & Policy** | `~/.agents/skills/memolatch/SKILL.md` + global rules block (or Kalki deny-first `policy.toml`) + `memolatch` on `PATH` | T3 Code (auto-discovers shadow Claude/Codex profiles), OpenCode, Kalki, Windsurf / Devin Desktop, Cline, Roo Code, DeepSeek Harness (`dsh`), Pi (`oh-my-pi` via `RULES.md`), Goose, Amp, JetBrains Junie, and **future Agent Skills compliant harnesses** | Yes | Yes | Yes (real file copies, no admin symlinks) |
 | **Tier 3: Direct Obsidian / Editor** | Standard Markdown + YAML frontmatter + `[[wikilinks]]` | Obsidian, VS Code, Neovim, or any file/shell-capable agent | Yes | Yes | Yes |
 
 ### Real-World Harness Edge Cases Explicitly Handled
@@ -184,7 +204,7 @@ irm https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.ps1 | i
 | **GBrain** | Partial (keyless keyword, LLM for enrich) | No (Bun + MCP per client) | Yes (Markdown + PGLite) | Bun/PGLite friction | Trust labels; weak on temporal state changes | MIT |
 | **Basic Memory** | Yes | No (Python `uvx` + MCP required) | Yes (Markdown + SQLite) | Python `uvx` shim friction | No evidence gating or injection scanner | AGPL-3.0 |
 | **OMEGA-Memory** | Yes (free tier capped at 2K/5K items) | No (Unix socket daemon + MCP) | No (SQLite only) | No (Unix sockets; Claude Code only) | Basic data-vs-instruction label | Apache-2.0 Open-Core |
-| **Mem0 / Zep** | No (LLM write path required) | No (SDK/Cloud/Neo4j/MCP) | No | Server/Cloud dependent | LLM-judged updates; no deterministic cascade | Apache-2.0 / Cloud |
+| **Mem0 / Supermemory / Zep** | No (cloud/LLM write path required) | No (Cloud/SDK/Neo4j/MCP) | No | Server/Cloud dependent | LLM-judged updates; no deterministic cascade | Apache-2.0 / Cloud |
 | **MemoLatch** | **Yes (100% agent-powered)** | **Yes (single `< 12 MB` Rust CLI)** | **Yes (`~/.memolatch` vault)** | **Yes (native `.exe`, SQLite WAL)** | **Yes (3-Lane Gates + `< 2 ms` L1 sanitizer + git staleness)** | **MIT** |
 
 ---

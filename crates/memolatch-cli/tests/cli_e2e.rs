@@ -520,11 +520,24 @@ fn cli_error_exit_codes_and_hook_4mib_bound() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
 
-    // Uninitialized vault -> NotFound (exit 3)
+    // Strict commands on an uninitialized vault -> NotFound (exit 3) without bootstrapping
     memolatch_cmd(&home, &vault, &repo)
-        .arg("status")
+        .arg("rebuild")
         .assert()
         .code(3);
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["read-ref", "ev_01J00000000000000000000000"])
+        .assert()
+        .code(3);
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["confirm", "mem_01J00000000000000000000000"])
+        .assert()
+        .code(3);
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["invalidate", "--file", "src/auth.rs"])
+        .assert()
+        .code(3);
+    assert!(!vault.exists(), "strict commands must not bootstrap vault");
 
     // Doctor on uninitialized vault -> ok=false, exit 1
     let doc_out = memolatch_cmd(&home, &vault, &repo)
@@ -838,4 +851,160 @@ fn save_and_supersede_reject_contradictory_lane_and_kind() {
         .assert()
         .code(4)
         .stderr(predicate::str::contains("contradictory"));
+}
+
+#[test]
+fn lazy_bootstrap_works_without_init_for_everyday_commands() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_sample_git_repo(&repo);
+
+    let make_cmd = |vault_dir: &Path| {
+        let mut cmd = memolatch_cmd(&home, vault_dir, &repo);
+        // Exercise explicit `--vault <dir>` without relying on MEMOLATCH_VAULT env var.
+        cmd.env_remove("MEMOLATCH_VAULT");
+        cmd
+    };
+
+    // 1. Fresh `--vault` works immediately with `save` -> `context` -> `recall` -> `status`
+    let vault_flow = tmp.path().join("fresh-save-vault");
+    assert!(!vault_flow.exists());
+
+    let saved = run_json(make_cmd(&vault_flow).args([
+        "--vault",
+        vault_flow.to_str().unwrap(),
+        "save",
+        "--lane",
+        "decision",
+        "--text",
+        "Lazy bootstrap lets agents save immediately without running init first.",
+        "--json",
+    ]));
+    let saved_id = saved["id"].as_str().unwrap().to_string();
+    assert!(vault_flow.join(".latch").join("config.toml").is_file());
+    assert!(vault_flow.join(".latch").join("index.sqlite").is_file());
+    assert!(vault_flow.join("INDEX.md").is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&vault_flow).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "lazy-bootstrapped vault dir must be 0o700");
+        let cfg_mode = fs::metadata(vault_flow.join(".latch").join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            cfg_mode, 0o600,
+            "lazy-bootstrapped config.toml must be 0o600"
+        );
+    }
+
+    let ctx = run_json(make_cmd(&vault_flow).args([
+        "--vault",
+        vault_flow.to_str().unwrap(),
+        "context",
+        "--json",
+    ]));
+    assert!(
+        ctx["rendered_markdown"]
+            .as_str()
+            .is_some_and(|md| md.contains("Lazy bootstrap lets agents save immediately"))
+    );
+
+    let hits = run_json(make_cmd(&vault_flow).args([
+        "--vault",
+        vault_flow.to_str().unwrap(),
+        "recall",
+        "bootstrap",
+        "--json",
+    ]));
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["entry"]["id"] == saved_id)
+    );
+
+    let status = run_json(make_cmd(&vault_flow).args([
+        "--vault",
+        vault_flow.to_str().unwrap(),
+        "status",
+        "--json",
+    ]));
+    assert_eq!(status["audit_chain_valid"], true);
+    assert_eq!(status["active_entries"], 1);
+
+    // 2. Cold `--vault` also works directly with `context`, `recall`, `status`, `connect`, and `open`
+    let vault_ctx = tmp.path().join("fresh-context-vault");
+    let cold_ctx = run_json(make_cmd(&vault_ctx).args([
+        "--vault",
+        vault_ctx.to_str().unwrap(),
+        "context",
+        "--json",
+    ]));
+    assert!(cold_ctx["rendered_markdown"].as_str().is_some());
+    assert!(vault_ctx.join(".latch").join("config.toml").is_file());
+
+    let vault_recall = tmp.path().join("fresh-recall-vault");
+    let cold_recall = run_json(make_cmd(&vault_recall).args([
+        "--vault",
+        vault_recall.to_str().unwrap(),
+        "recall",
+        "anything",
+        "--json",
+    ]));
+    assert_eq!(cold_recall.as_array().unwrap().len(), 0);
+    assert!(vault_recall.join(".latch").join("config.toml").is_file());
+
+    let vault_status = tmp.path().join("fresh-status-vault");
+    let cold_status = run_json(make_cmd(&vault_status).args([
+        "--vault",
+        vault_status.to_str().unwrap(),
+        "status",
+        "--json",
+    ]));
+    assert_eq!(cold_status["audit_chain_valid"], true);
+    assert_eq!(cold_status["active_entries"], 0);
+
+    let vault_connect = tmp.path().join("fresh-connect-vault");
+    let cold_connect = run_json(make_cmd(&vault_connect).args([
+        "--vault",
+        vault_connect.to_str().unwrap(),
+        "connect",
+        "all",
+        "--json",
+    ]));
+    assert!(cold_connect["files_written"].is_array());
+    assert!(vault_connect.join(".latch").join("config.toml").is_file());
+
+    let vault_open = tmp.path().join("fresh-open-vault");
+    make_cmd(&vault_open)
+        .args(["--vault", vault_open.to_str().unwrap(), "open"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(vault_open.to_str().unwrap()));
+    assert!(vault_open.join(".latch").join("config.toml").is_file());
+
+    // 3. Invalid CLI arguments must fail before lazily bootstrapping a stray vault
+    let vault_invalid = tmp.path().join("should-not-bootstrap");
+    make_cmd(&vault_invalid)
+        .args([
+            "--vault",
+            vault_invalid.to_str().unwrap(),
+            "save",
+            "--lane",
+            "bogus",
+            "--text",
+            "Should fail validation first.",
+        ])
+        .assert()
+        .code(4);
+    assert!(
+        !vault_invalid.exists(),
+        "invalid save arguments must not bootstrap a vault directory"
+    );
 }
