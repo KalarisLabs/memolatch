@@ -6,9 +6,14 @@ cd "$REPO_ROOT"
 
 echo "==> Checking MemoLatch architectural invariants..."
 
-# 1. Verify Cargo.lock exists and contains zero banned crates
+# 1. Verify Cargo.lock exists and resolved workspace dependencies contain zero banned crates
 if [[ ! -f "Cargo.lock" ]]; then
   echo "ERROR: Cargo.lock is missing. Run 'cargo check --workspace' first." >&2
+  exit 1
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "ERROR: cargo is required to resolve active workspace dependencies." >&2
   exit 1
 fi
 
@@ -37,19 +42,28 @@ BANNED_EXACT=(
 )
 
 FAILED=0
-LOCK_NAMES="$(grep -E '^name = "' Cargo.lock | sed -E 's/^name = "([^"]+)"$/\1/' | sort -u)"
+# Resolve active workspace dependencies (normal, build, and dev) for the native host target
+# rather than grepping raw Cargo.lock, avoiding false positives from unreachable target-gated
+# crates (e.g., wasm/emscripten-only dependencies). Complements cargo-deny's multi-target check.
+RESOLVED_TREE="$(cargo tree --locked --workspace --all-features --edges normal,build,dev --prefix none --format '{p}')"
+DEP_NAMES="$(printf '%s\n' "$RESOLVED_TREE" | awk 'NF {print $1}' | sort -u)"
+
+if [[ -z "$DEP_NAMES" ]]; then
+  echo "ERROR: Failed to resolve workspace dependencies via cargo tree." >&2
+  exit 1
+fi
 
 for crate in "${BANNED_EXACT[@]}"; do
-  if printf '%s\n' "$LOCK_NAMES" | grep -Fxq "$crate"; then
-    echo "ERROR: Banned crate detected in Cargo.lock: $crate" >&2
+  if printf '%s\n' "$DEP_NAMES" | grep -Fxq "$crate"; then
+    echo "ERROR: Banned crate detected in resolved dependency graph: $crate" >&2
     FAILED=1
   fi
 done
 
 # Also catch any crate name containing openai, anthropic, or mcp-server/rmcp variants
-if printf '%s\n' "$LOCK_NAMES" | grep -iE '(^|[-_])(openai|anthropic)($|[-_])' >/dev/null 2>&1; then
-  echo "ERROR: LLM vendor crate detected in Cargo.lock:" >&2
-  printf '%s\n' "$LOCK_NAMES" | grep -iE '(^|[-_])(openai|anthropic)($|[-_])' >&2
+if printf '%s\n' "$DEP_NAMES" | grep -iE '(^|[-_])(openai|anthropic)($|[-_])' >/dev/null 2>&1; then
+  echo "ERROR: LLM vendor crate detected in resolved dependency graph:" >&2
+  printf '%s\n' "$DEP_NAMES" | grep -iE '(^|[-_])(openai|anthropic)($|[-_])' >&2
   FAILED=1
 fi
 
