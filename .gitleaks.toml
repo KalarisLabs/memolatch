@@ -1,0 +1,22 @@
+title = "MemoLatch Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Sanitizer PEM private-key regex rule definition in sanitize.rs (not a real private key)"
+paths = [
+  '''^crates/memolatch-core/src/sanitize\.rs$''',
+]
+regexes = [
+  '''-----BEGIN \(\?:RSA \|EC \|DSA \|OPENSSH \|ENCRYPTED \|PGP \)\?PRIVATE KEY-----''',
+]
+
+[[allowlists]]
+description = "Synthetic secret-redaction test fixture in secbench_l1.rs (historical commit e69d7d3)"
+paths = [
+  '''^crates/memolatch-core/tests/secbench_l1\.rs$''',
+]
+commits = [
+  "e69d7d324eaef26fa16de48e145a4d3969f64abf",
+]

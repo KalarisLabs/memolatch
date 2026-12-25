@@ -1,0 +1,75 @@
+# cargo-deny configuration for MemoLatch
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-unknown-linux-musl" },
+    { triple = "aarch64-unknown-linux-musl" },
+    { triple = "x86_64-apple-darwin" },
+    { triple = "aarch64-apple-darwin" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "aarch64-pc-windows-msvc" },
+]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # Zero async runtimes
+    { crate = "tokio", reason = "MemoLatch is a synchronous sub-5ms single-binary CLI with no daemon or async runtime" },
+    { crate = "async-std", reason = "MemoLatch is synchronous; async runtimes are forbidden" },
+    { crate = "smol", reason = "MemoLatch is synchronous; async runtimes are forbidden" },
+
+    # Zero HTTP clients / servers / TLS stacks
+    { crate = "reqwest", reason = "MemoLatch makes zero network or LLM API calls" },
+    { crate = "hyper", reason = "MemoLatch exposes zero HTTP endpoints and makes zero network calls" },
+    { crate = "ureq", reason = "MemoLatch makes zero network calls" },
+    { crate = "openssl", reason = "No TLS stack permitted in MemoLatch" },
+    { crate = "openssl-sys", reason = "No native OpenSSL dependency permitted in MemoLatch" },
+    { crate = "rustls", reason = "No TLS stack permitted in MemoLatch" },
+
+    # Zero Wasm / heavy rule engines / deprecated YAML / bloated regex
+    { crate = "wasmtime", reason = "Avoids multi-MB binary bloat and WASI attack surface" },
+    { crate = "yara-x", reason = "Avoids Wasmtime/Cranelift bloat; use 3-stage aho-corasick + regex-lite sanitizer" },
+    { crate = "serde_yaml", reason = "Deprecated and archived; use hand-rolled zero-copy frontmatter parser" },
+    { crate = "regex", reason = "Avoids ~1.5 MB Unicode table bloat; use regex-lite + aho-corasick" },
+
+    # Zero alternative heavy storage / search engines
+    { crate = "tantivy", reason = "Single-writer heavy index; use bundled SQLite FTS5" },
+    { crate = "duckdb", reason = "Heavy OLAP binary bloat; use bundled SQLite WAL" },
+    { crate = "redb", reason = "Exclusive single-process lock breaks concurrent hooks; use SQLite WAL" },
+
+    # Zero embedded ML / MCP / LLM SDKs
+    { crate = "ort", reason = "MemoLatch is strictly zero-LLM and zero-ML" },
+    { crate = "candle-core", reason = "MemoLatch is strictly zero-LLM and zero-ML" },
+    { crate = "rmcp", reason = "MemoLatch intentionally exposes zero MCP server" },
+    { crate = "openai", reason = "MemoLatch never embeds or calls LLM SDKs" },
+    { crate = "anthropic", reason = "MemoLatch never embeds or calls LLM SDKs" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

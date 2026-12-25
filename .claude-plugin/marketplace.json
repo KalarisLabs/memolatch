@@ -1,0 +1,43 @@
+{
+  "name": "memolatch",
+  "owner": {
+    "name": "Kalaris Labs",
+    "url": "https://github.com/KalarisLabs/memolatch"
+  },
+  "metadata": {
+    "description": "One local, zero-LLM, zero-MCP, Obsidian-style memory vault shared across every coding agent on your computer.",
+    "version": "0.0.1"
+  },
+  "plugins": [
+    {
+      "name": "memolatch",
+      "description": "Local Obsidian Markdown memory vault for coding agents (native CLI hooks + Agent Skill, zero MCP server, zero LLM API keys).",
+      "version": "0.0.1",
+      "author": {
+        "name": "Kalaris Labs",
+        "url": "https://github.com/KalarisLabs/memolatch"
+      },
+      "homepage": "https://github.com/KalarisLabs/memolatch",
+      "repository": "https://github.com/KalarisLabs/memolatch",
+      "license": "MIT",
+      "category": "developer-tools",
+      "keywords": [
+        "agent-memory",
+        "obsidian",
+        "markdown",
+        "sqlite-fts5",
+        "local-first",
+        "zero-mcp",
+        "zero-llm",
+        "claude-code",
+        "codex",
+        "multi-agent"
+      ],
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/memolatch"
+      ]
+    }
+  ]
+}
