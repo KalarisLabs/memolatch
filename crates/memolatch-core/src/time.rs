@@ -196,6 +196,14 @@ pub fn parse_rfc3339_utc(s: &str) -> Result<i64> {
         })
 }
 
+/// Normalizes any valid RFC-3339 timestamp (including explicit `±HH:MM` offsets
+/// and fractional seconds) into canonical UTC `YYYY-MM-DDTHH:MM:SSZ` so
+/// lexicographical SQLite comparisons and read-time checks are 100% consistent.
+pub fn normalize_rfc3339_utc(s: &str) -> Result<String> {
+    let epoch_ms = parse_rfc3339_utc(s)?;
+    Ok(format_rfc3339_utc(epoch_ms))
+}
+
 /// Adds `ttl_seconds` to an RFC-3339 UTC timestamp and returns the resulting
 /// canonical RFC-3339 UTC string.
 pub fn add_seconds_rfc3339(rfc3339: &str, ttl_seconds: u64) -> Result<String> {

@@ -103,6 +103,35 @@ pub struct DetailedStatusCounts {
     pub distinct_projects: usize,
 }
 
+/// Bi-temporal lifecycle status transition tuple:
+/// `(entry_id, status, freshness, valid_to, superseded_at)`.
+pub type MemoryStatusUpdate = (
+    String,
+    EntryStatus,
+    Freshness,
+    Option<String>,
+    Option<String>,
+);
+
+/// Atomic batch of SQLite index updates committed together inside a single
+/// `BEGIN IMMEDIATE` transaction after Markdown writes succeed (ensuring zero
+/// ghost DB rows if disk persistence fails).
+#[derive(Debug, Default)]
+pub struct VaultMutation<'a> {
+    /// Memory entries to upsert into `memories` + `memories_fts`.
+    pub upsert_memories: Vec<&'a MemoryEntry>,
+    /// Lifecycle updates `(id, status, freshness, valid_to, superseded_at)`.
+    pub status_updates: Vec<MemoryStatusUpdate>,
+    /// Directed lineage edges to cycle-check and insert atomically.
+    pub lineage_edges: Vec<LineageEdge>,
+    /// Distinct session confirmations `(entry_id, session_id, confirmed_at)` to record.
+    pub confirmations: Vec<(String, String, String)>,
+    /// Updated `vault_files` stat/hash cache entries.
+    pub vault_files: Vec<VaultFileRecord>,
+    /// Optional tamper-evident audit event `(timestamp_utc, event_type, harness, payload)`.
+    pub audit_event: Option<(String, String, String, serde_json::Value)>,
+}
+
 /// High-speed bundled SQLite WAL + FTS5 index handle for MemoLatch.
 #[derive(Debug)]
 pub struct IndexDb {
@@ -263,6 +292,16 @@ CREATE TABLE IF NOT EXISTS hook_dedup (
 
 CREATE INDEX IF NOT EXISTS idx_hook_dedup_seen_ms
     ON hook_dedup(seen_ms DESC);
+
+CREATE TABLE IF NOT EXISTS entry_confirmations (
+    entry_id     TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL,
+    PRIMARY KEY (entry_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entry_confirmations_entry
+    ON entry_confirmations(entry_id);
 "#;
 
 const MEMORY_SELECT_COLS: &str = "\
@@ -386,7 +425,7 @@ impl IndexDb {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         }
 
-        let schema_ready = conn
+        let version_ok = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = 'schema_version'",
                 [],
@@ -397,6 +436,18 @@ impl IndexDb {
             .flatten()
             .and_then(|v| v.parse::<u32>().ok())
             == Some(SCHEMA_VERSION);
+        let confirmations_table_ok = version_ok
+            && conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_confirmations'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+        let schema_ready = version_ok && confirmations_table_ok;
 
         let mut db = Self {
             conn,
@@ -549,7 +600,7 @@ impl IndexDb {
                 evidence.byte_len
             ))
         })?;
-        let observed_ms = parse_rfc3339_utc_ms(&evidence.created_at).unwrap_or(0);
+        let observed_ms = crate::time::parse_rfc3339_utc(&evidence.created_at).unwrap_or(0);
         let harness = evidence.actor_harness.as_deref().unwrap_or("");
         let tx = self.begin_immediate()?;
         tx.execute(
@@ -680,13 +731,14 @@ impl IndexDb {
     // Memories & FTS5 synchronized index (`memories` + `memories_fts`)
     // -------------------------------------------------------------------------
 
-    /// Inserts or updates a single memory entry (keeping `memories_fts` in sync
-    /// via triggers inside `BEGIN IMMEDIATE`).
+    /// Inserts or updates a single memory entry (keeping `memories_fts` and
+    /// `entry_confirmations` in sync inside `BEGIN IMMEDIATE`).
     pub fn upsert_memory(&mut self, entry: &MemoryEntry) -> Result<()> {
         let tx = self.begin_immediate()?;
         {
             let mut stmt = tx.prepare(UPSERT_MEMORY_SQL)?;
             execute_upsert_memory(&mut stmt, entry)?;
+            seed_entry_confirmations(&tx, entry)?;
         }
         tx.commit()?;
         Ok(())
@@ -703,6 +755,7 @@ impl IndexDb {
             let mut stmt = tx.prepare(UPSERT_MEMORY_SQL)?;
             for entry in entries {
                 execute_upsert_memory(&mut stmt, entry)?;
+                seed_entry_confirmations(&tx, entry)?;
             }
         }
         tx.commit()?;
@@ -808,7 +861,8 @@ impl IndexDb {
         Ok(affected)
     }
 
-    /// Updates a memory entry's bi-temporal lifecycle status and freshness.
+    /// Updates a memory entry's bi-temporal lifecycle status and freshness,
+    /// normalizing `valid_to` to canonical UTC `YYYY-MM-DDTHH:MM:SSZ` when valid RFC-3339.
     pub fn mark_memory_status(
         &mut self,
         id: &str,
@@ -817,6 +871,7 @@ impl IndexDb {
         valid_to: Option<&str>,
         superseded_at: Option<&str>,
     ) -> Result<()> {
+        let norm_valid_to = valid_to.map(normalize_timestamp_lossless);
         let tx = self.begin_immediate()?;
         let affected = tx.execute(
             "UPDATE memories
@@ -828,7 +883,7 @@ impl IndexDb {
             rusqlite::params![
                 status.as_str(),
                 freshness.as_str(),
-                valid_to,
+                norm_valid_to,
                 superseded_at,
                 id,
             ],
@@ -879,6 +934,100 @@ impl IndexDb {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
+    /// Read-only inspection of recorded session confirmations for `entry_id`.
+    ///
+    /// Returns `(already_confirmed_by_session, sorted_session_ids)`.
+    pub fn check_session_confirmation(
+        &self,
+        entry_id: &str,
+        session_id: &str,
+    ) -> Result<(bool, Vec<String>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id FROM entry_confirmations
+             WHERE entry_id = ?1
+             ORDER BY session_id ASC",
+        )?;
+        let rows = stmt.query_map([entry_id], |row| row.get::<_, String>(0))?;
+        let mut sessions = Vec::new();
+        let mut already_present = false;
+        for row in rows {
+            let sid = row?;
+            if sid == session_id {
+                already_present = true;
+            }
+            sessions.push(sid);
+        }
+        Ok((already_present, sessions))
+    }
+
+    /// Records a session-scoped confirmation in `entry_confirmations` inside
+    /// `BEGIN IMMEDIATE`, syncing `memories.confirm_count` to the distinct
+    /// session count and promoting a Lane C advisory when
+    /// `force_promote || distinct_count >= required_sessions`.
+    ///
+    /// Repeated confirmations from the same `session_id` are idempotent and do
+    /// NOT increment `confirm_count` or trigger cross-session promotion.
+    ///
+    /// Returns `(distinct_confirm_count, was_new_session, promoted)`.
+    pub fn record_session_confirmation(
+        &mut self,
+        entry_id: &str,
+        session_id: &str,
+        confirmed_at: &str,
+        required_sessions: usize,
+        force_promote: bool,
+    ) -> Result<(u64, bool, bool)> {
+        let tx = self.begin_immediate()?;
+        let exists_lane: Option<String> = tx
+            .query_row(
+                "SELECT lane FROM memories WHERE id = ?1",
+                [entry_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(lane_str) = exists_lane else {
+            return Err(MemolatchError::NotFound(format!(
+                "memory entry '{entry_id}' not found"
+            )));
+        };
+
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO entry_confirmations (entry_id, session_id, confirmed_at)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![entry_id, session_id, confirmed_at],
+        )?;
+        let was_new = inserted > 0;
+
+        let distinct_i64: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM entry_confirmations WHERE entry_id = ?1",
+            [entry_id],
+            |r| r.get(0),
+        )?;
+        let distinct_count = u64::try_from(distinct_i64.max(1)).unwrap_or(1);
+        let required_u64 = u64::try_from(required_sessions.max(1)).unwrap_or(2);
+        let promote = lane_str == "C" && (force_promote || distinct_count >= required_u64);
+
+        if promote {
+            tx.execute(
+                "UPDATE memories
+                 SET confirm_count = ?1,
+                     trust_tier    = 'agent_confirmed',
+                     kind          = CASE WHEN kind = 'advisory' THEN 'lesson' ELSE kind END
+                 WHERE id = ?2",
+                rusqlite::params![i64::try_from(distinct_count).unwrap_or(1), entry_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE memories
+                 SET confirm_count = ?1
+                 WHERE id = ?2",
+                rusqlite::params![i64::try_from(distinct_count).unwrap_or(1), entry_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok((distinct_count, was_new, promote))
+    }
+
     /// Increments `usefulness_hits` for a memory entry and returns the new count.
     pub fn increment_usefulness(&mut self, id: &str) -> Result<u64> {
         let tx = self.begin_immediate()?;
@@ -902,9 +1051,133 @@ impl IndexDb {
         Ok(u64::try_from(hits).unwrap_or(0))
     }
 
+    /// Atomically applies a full [`VaultMutation`] (lineage cycle checks +
+    /// inserts, memory upserts, status updates, distinct session confirmations,
+    /// `vault_files` stat cache updates, and SHA-256 hash-chained `audit_ledger`
+    /// append) inside a single `BEGIN IMMEDIATE` transaction.
+    pub fn commit_vault_mutation(
+        &mut self,
+        mutation: &VaultMutation<'_>,
+    ) -> Result<Option<AuditLedgerEntry>> {
+        let tx = self.begin_immediate()?;
+
+        // 1. Validate and insert all lineage edges first.
+        for edge in &mutation.lineage_edges {
+            validate_single_edge_in_conn(&tx, edge, &[])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO lineage_edges (from_id, to_id, relation, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    edge.from_id,
+                    edge.to_id,
+                    edge.relation.as_str(),
+                    edge.created_at,
+                ],
+            )?;
+        }
+
+        // 2. Upsert memories and seed `entry_confirmations`.
+        if !mutation.upsert_memories.is_empty() {
+            let mut stmt = tx.prepare(UPSERT_MEMORY_SQL)?;
+            for entry in &mutation.upsert_memories {
+                execute_upsert_memory(&mut stmt, entry)?;
+                seed_entry_confirmations(&tx, entry)?;
+            }
+        }
+
+        // 3. Apply explicit status / freshness / bi-temporal transitions.
+        for (id, status, freshness, valid_to, superseded_at) in &mutation.status_updates {
+            let norm_valid_to = valid_to.as_deref().map(normalize_timestamp_lossless);
+            let affected = tx.execute(
+                "UPDATE memories
+                 SET status        = ?1,
+                     freshness     = ?2,
+                     valid_to      = COALESCE(?3, valid_to),
+                     superseded_at = COALESCE(?4, superseded_at)
+                 WHERE id = ?5",
+                rusqlite::params![
+                    status.as_str(),
+                    freshness.as_str(),
+                    norm_valid_to,
+                    superseded_at,
+                    id,
+                ],
+            )?;
+            if affected == 0 {
+                return Err(MemolatchError::NotFound(format!(
+                    "memory entry '{id}' not found"
+                )));
+            }
+        }
+
+        // 4. Record distinct session confirmations and sync `confirm_count`.
+        for (entry_id, session_id, confirmed_at) in &mutation.confirmations {
+            tx.execute(
+                "INSERT OR IGNORE INTO entry_confirmations (entry_id, session_id, confirmed_at)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![entry_id, session_id, confirmed_at],
+            )?;
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM entry_confirmations WHERE entry_id = ?1",
+                [entry_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE memories SET confirm_count = ?1 WHERE id = ?2",
+                rusqlite::params![count.max(1), entry_id],
+            )?;
+        }
+
+        // 5. Upsert `vault_files` stat/hash records.
+        for file in &mutation.vault_files {
+            let byte_len = i64::try_from(file.byte_len).map_err(|_| {
+                MemolatchError::InvalidInput(format!(
+                    "byte_len exceeds i64 range: {}",
+                    file.byte_len
+                ))
+            })?;
+            tx.execute(
+                "INSERT INTO vault_files (rel_path, blake3_hex, mtime_ns, byte_len, last_synced_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rel_path) DO UPDATE SET
+                     blake3_hex     = excluded.blake3_hex,
+                     mtime_ns       = excluded.mtime_ns,
+                     byte_len       = excluded.byte_len,
+                     last_synced_ms = excluded.last_synced_ms",
+                rusqlite::params![
+                    file.rel_path,
+                    file.blake3_hex,
+                    file.mtime_ns,
+                    byte_len,
+                    file.last_synced_ms,
+                ],
+            )?;
+        }
+
+        // 6. Append tamper-evident audit ledger record atomically inside the same tx.
+        let audit_entry = if let Some((ts, event_type, harness, payload)) = &mutation.audit_event {
+            Some(append_audit_in_tx(&tx, ts, event_type, harness, payload)?)
+        } else {
+            None
+        };
+
+        tx.commit()?;
+        Ok(audit_entry)
+    }
+
     // -------------------------------------------------------------------------
     // Acyclic bi-temporal lineage DAG (`lineage_edges`)
     // -------------------------------------------------------------------------
+
+    /// Read-only pre-flight cycle check for a batch of candidate lineage edges
+    /// (checks self-loops, cycles against existing `lineage_edges`, and cycles
+    /// formed within `edges` themselves without mutating SQLite).
+    pub fn validate_lineage_edges(&self, edges: &[LineageEdge]) -> Result<()> {
+        for (idx, edge) in edges.iter().enumerate() {
+            validate_single_edge_in_conn(&self.conn, edge, &edges[..idx])?;
+        }
+        Ok(())
+    }
 
     /// Inserts a directed lineage edge `(from_id -> to_id)` after verifying
     /// via BFS reachability inside `BEGIN IMMEDIATE` that the edge introduces
@@ -916,46 +1189,8 @@ impl IndexDb {
     /// - `mem_new --supersedes--> mem_old`
     /// - `actor_or_mem --confirms--> mem_advisory`
     pub fn add_lineage_edge(&mut self, edge: &LineageEdge) -> Result<()> {
-        if edge.from_id.is_empty() || edge.to_id.is_empty() {
-            return Err(MemolatchError::InvalidInput(
-                "lineage edge endpoints must be non-empty".to_string(),
-            ));
-        }
-        if edge.from_id == edge.to_id {
-            return Err(MemolatchError::CycleDetected(format!(
-                "self-loop rejected on node '{}'",
-                edge.from_id
-            )));
-        }
-
         let tx = self.begin_immediate()?;
-
-        // Check whether `edge.from_id` is already reachable from `edge.to_id`.
-        // If `to_id ->* from_id`, adding `from_id -> to_id` would close a cycle.
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        visited.insert(edge.to_id.clone());
-        queue.push_back(edge.to_id.clone());
-
-        {
-            let mut stmt = tx.prepare("SELECT to_id FROM lineage_edges WHERE from_id = ?1")?;
-            while let Some(current) = queue.pop_front() {
-                let neighbors = stmt.query_map([&current], |row| row.get::<_, String>(0))?;
-                for next_res in neighbors {
-                    let next = next_res?;
-                    if next == edge.from_id {
-                        return Err(MemolatchError::CycleDetected(format!(
-                            "edge '{}' -> '{}' ({}) creates a lineage cycle",
-                            edge.from_id, edge.to_id, edge.relation
-                        )));
-                    }
-                    if visited.insert(next.clone()) {
-                        queue.push_back(next);
-                    }
-                }
-            }
-        }
-
+        validate_single_edge_in_conn(&tx, edge, &[])?;
         tx.execute(
             "INSERT OR IGNORE INTO lineage_edges (from_id, to_id, relation, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1459,9 +1694,9 @@ impl IndexDb {
     // -------------------------------------------------------------------------
 
     /// Atomically clears all Markdown-derived index tables (`memories`,
-    /// `memories_fts`, `vault_files`, `lineage_edges`) inside a single
-    /// `BEGIN IMMEDIATE` transaction while preserving `meta`, `audit_ledger`,
-    /// `evidence_refs`, `harness_state`, and `hook_dedup`.
+    /// `memories_fts`, `vault_files`, `lineage_edges`, `entry_confirmations`)
+    /// inside a single `BEGIN IMMEDIATE` transaction while preserving `meta`,
+    /// `audit_ledger`, `evidence_refs`, `harness_state`, and `hook_dedup`.
     pub fn clear_derived_tables(&mut self) -> Result<()> {
         let tx = self.begin_immediate()?;
         tx.execute("DELETE FROM memories", [])?;
@@ -1471,6 +1706,7 @@ impl IndexDb {
         )?;
         tx.execute("DELETE FROM vault_files", [])?;
         tx.execute("DELETE FROM lineage_edges", [])?;
+        tx.execute("DELETE FROM entry_confirmations", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -1588,6 +1824,10 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
             })
         })
         .transpose()?;
+    let normalized_expires_at = entry
+        .expires_at
+        .as_deref()
+        .map(normalize_timestamp_lossless);
     let superseded_at = if entry.status == EntryStatus::Superseded {
         Some(entry.updated_at.as_str())
     } else {
@@ -1615,7 +1855,7 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
         entry.worktree_branch,
         confirm_count,
         entry.created_at,
-        entry.expires_at,
+        normalized_expires_at,
         entry.updated_at,
         superseded_at,
         entry.source_file.as_deref().unwrap_or(""),
@@ -1630,6 +1870,79 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
         entry.verified_at,
     ])?;
     Ok(())
+}
+
+fn seed_entry_confirmations(tx: &Transaction<'_>, entry: &MemoryEntry) -> Result<()> {
+    for sid in &entry.confirmed_sessions {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO entry_confirmations (entry_id, session_id, confirmed_at)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![entry.id, trimmed, entry.created_at],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_single_edge_in_conn(
+    conn: &Connection,
+    edge: &LineageEdge,
+    extra_edges: &[LineageEdge],
+) -> Result<()> {
+    if edge.from_id.is_empty() || edge.to_id.is_empty() {
+        return Err(MemolatchError::InvalidInput(
+            "lineage edge endpoints must be non-empty".to_string(),
+        ));
+    }
+    if edge.from_id == edge.to_id {
+        return Err(MemolatchError::CycleDetected(format!(
+            "self-loop rejected on node '{}'",
+            edge.from_id
+        )));
+    }
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited.insert(edge.to_id.clone());
+    queue.push_back(edge.to_id.clone());
+
+    let mut stmt = conn.prepare("SELECT to_id FROM lineage_edges WHERE from_id = ?1")?;
+    while let Some(current) = queue.pop_front() {
+        let neighbors = stmt.query_map([&current], |row| row.get::<_, String>(0))?;
+        for next_res in neighbors {
+            let next = next_res?;
+            if next == edge.from_id {
+                return Err(MemolatchError::CycleDetected(format!(
+                    "edge '{}' -> '{}' ({}) creates a lineage cycle",
+                    edge.from_id, edge.to_id, edge.relation
+                )));
+            }
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+        for pending in extra_edges {
+            if pending.from_id == current {
+                if pending.to_id == edge.from_id {
+                    return Err(MemolatchError::CycleDetected(format!(
+                        "edge '{}' -> '{}' ({}) creates a lineage cycle",
+                        edge.from_id, edge.to_id, edge.relation
+                    )));
+                }
+                if visited.insert(pending.to_id.clone()) {
+                    queue.push_back(pending.to_id.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_timestamp_lossless(raw: &str) -> String {
+    crate::time::normalize_rfc3339_utc(raw).unwrap_or_else(|_| raw.to_string())
 }
 
 fn row_to_vault_file(row: &Row<'_>) -> rusqlite::Result<VaultFileRecord> {
@@ -1935,7 +2248,7 @@ fn effective_freshness_for_ttl(entry: &MemoryEntry, now_ms: i64) -> (Freshness, 
         return (Freshness::Expired, None);
     }
     if let Some(ref expires_str) = entry.expires_at
-        && let Some(exp_ms) = parse_rfc3339_utc_ms(expires_str)
+        && let Ok(exp_ms) = crate::time::parse_rfc3339_utc(expires_str)
         && exp_ms <= now_ms
     {
         return (
@@ -2108,46 +2421,4 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn non_empty_opt(s: String) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
-}
-
-/// Minimal pure-Rust RFC-3339 UTC (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) to epoch ms
-/// parser using Howard Hinnant's civil-from-days formula (avoids depending on
-/// sibling Wave-2B modules).
-fn parse_rfc3339_utc_ms(input: &str) -> Option<i64> {
-    let bytes = input.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || (bytes[10] != b'T' && bytes[10] != b't')
-    {
-        return None;
-    }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
-    let year: i64 = input.get(0..4)?.parse().ok()?;
-    let month: u32 = input.get(5..7)?.parse().ok()?;
-    let day: u32 = input.get(8..10)?.parse().ok()?;
-    let hour: i64 = input.get(11..13)?.parse().ok()?;
-    let minute: i64 = input.get(14..16)?.parse().ok()?;
-    let second: i64 = input.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-
-    let adj_year = if month <= 2 { year - 1 } else { year };
-    let era = adj_year.div_euclid(400);
-    let yoe = adj_year - era * 400;
-    let month_i64 = i64::from(month);
-    let day_i64 = i64::from(day);
-    let doy = (153 * (month_i64 + if month_i64 > 2 { -3 } else { 9 }) + 2) / 5 + day_i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    Some(secs * 1_000)
 }

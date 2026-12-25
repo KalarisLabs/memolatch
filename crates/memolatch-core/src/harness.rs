@@ -651,10 +651,11 @@ pub fn detect_installed_harnesses(env: &OsEnv) -> Vec<DetectedHarness> {
         false,
     );
 
-    // 9. Devin Desktop/CLI (~/.devin or ~/.config/devin)
+    // 9. Devin Desktop/CLI (~/.devin, %APPDATA%\devin, or ~/.config/devin)
     {
         let dot_devin = env.home.join(".devin");
         let cfg_devin = env.config_root().join("devin");
+        let xdg_devin = env.xdg_config_home.join("devin");
         if is_dir(&dot_devin) {
             detected.push(DetectedHarness {
                 id: HarnessId::Devin,
@@ -664,9 +665,22 @@ pub fn detect_installed_harnesses(env: &OsEnv) -> Vec<DetectedHarness> {
                 is_orchestrator: false,
             });
         } else if is_dir(&cfg_devin) {
+            let via = if env.is_windows() {
+                "%APPDATA%\\devin"
+            } else {
+                "~/.config/devin"
+            };
             detected.push(DetectedHarness {
                 id: HarnessId::Devin,
                 config_dir: cfg_devin,
+                extra_config_dirs: Vec::new(),
+                detected_via: via.to_owned(),
+                is_orchestrator: false,
+            });
+        } else if is_dir(&xdg_devin) {
+            detected.push(DetectedHarness {
+                id: HarnessId::Devin,
+                config_dir: xdg_devin,
                 extra_config_dirs: Vec::new(),
                 detected_via: "~/.config/devin".to_owned(),
                 is_orchestrator: false,
@@ -911,6 +925,7 @@ pub fn connect_harnesses(
 
     // Always install the canonical ~/.agents/skills/memolatch/SKILL.md copy.
     install_skill_copy(
+        env,
         &env.canonical_agents_skills_dir(),
         None,
         &mut manifest,
@@ -1166,8 +1181,20 @@ pub fn check_coexistence_and_harnesses(env: &OsEnv, vault_root: &Path) -> Vec<Do
 pub fn format_hook_command(binary_path: &Path, event: &str, harness: HarnessId) -> String {
     let raw = binary_path.to_string_lossy();
     let is_windows_style = cfg!(windows) || looks_like_windows_path(&raw);
+    format_hook_command_for_os(binary_path, event, harness, is_windows_style)
+}
 
-    if is_windows_style {
+/// Formats a native binary hook invocation explicitly for either Windows
+/// double-quoting (`is_windows = true`) or POSIX single-quoting (`is_windows = false`).
+pub fn format_hook_command_for_os(
+    binary_path: &Path,
+    event: &str,
+    harness: HarnessId,
+    is_windows: bool,
+) -> String {
+    let raw = binary_path.to_string_lossy();
+
+    if is_windows {
         let needs_quotes = raw.chars().any(|c| {
             c.is_whitespace()
                 || matches!(
@@ -1402,6 +1429,7 @@ fn connect_single_harness(
             ];
             for dir in env.claude_config_dirs() {
                 install_skill_copy(
+                    env,
                     &dir.join("skills"),
                     Some(HarnessId::ClaudeCode),
                     manifest,
@@ -1475,6 +1503,7 @@ fn connect_single_harness(
             let gemini_dir = env.home.join(".gemini");
             let config_dir = gemini_dir.join("config");
             install_skill_copy(
+                env,
                 &config_dir.join("skills"),
                 Some(HarnessId::Antigravity),
                 manifest,
@@ -1744,6 +1773,7 @@ fn connect_single_harness(
         HarnessId::OhMyPi => {
             let omp_agent = env.omp_agent_dir();
             install_skill_copy(
+                env,
                 &omp_agent.join("skills"),
                 Some(HarnessId::OhMyPi),
                 manifest,
@@ -1792,6 +1822,7 @@ fn connect_single_harness(
         }
         HarnessId::Amp => {
             install_skill_copy(
+                env,
                 &env.amp_agents_skills_dir(),
                 Some(HarnessId::Amp),
                 manifest,
@@ -1808,6 +1839,7 @@ fn connect_single_harness(
         }
         HarnessId::Cline => {
             install_skill_copy(
+                env,
                 &env.home.join(".cline").join("skills"),
                 Some(HarnessId::Cline),
                 manifest,
@@ -1857,18 +1889,30 @@ fn connect_single_harness(
 /// Copies embedded `crate::SKILL_MD` as a real regular file (NEVER a symlink)
 /// into `<skills_root>/memolatch/SKILL.md`, enforcing symlink and root-escape guards.
 fn install_skill_copy(
+    env: &OsEnv,
     skills_root: &Path,
     harness: Option<HarnessId>,
     manifest: &mut ManagedManifest,
     now: &str,
     report: &mut ConnectReport,
 ) -> Result<()> {
-    // Reject symlinks on the raw uncanonicalized root, subdir, and target file
-    // BEFORE creating any directories or following canonicalized paths.
-    reject_if_symlink(skills_root)?;
+    // Reject symlinks on EVERY ancestor between the user's home/config anchor
+    // and `<skills_root>/memolatch/SKILL.md` BEFORE creating any directories
+    // (e.g., catches `~/.agents -> /tmp/outside` without false-positives on
+    // macOS system symlinks like `/var -> /private/var` above `env.home`).
     let raw_skill_dir = skills_root.join("memolatch");
-    reject_if_symlink(&raw_skill_dir)?;
     let raw_skill_file = raw_skill_dir.join("SKILL.md");
+    let config_root = env.config_root();
+    let anchor = if skills_root.starts_with(&env.home) {
+        env.home.as_path()
+    } else if skills_root.starts_with(&config_root) {
+        config_root.as_path()
+    } else {
+        skills_root.parent().unwrap_or(skills_root)
+    };
+    reject_symlink_chain(anchor, &raw_skill_file)?;
+    reject_if_symlink(skills_root)?;
+    reject_if_symlink(&raw_skill_dir)?;
     reject_if_symlink(&raw_skill_file)?;
 
     fs::create_dir_all(skills_root)?;
@@ -3430,6 +3474,19 @@ fn reject_if_symlink(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn reject_symlink_chain(anchor: &Path, target: &Path) -> Result<()> {
+    if let Ok(rel) = target.strip_prefix(anchor) {
+        let mut cursor = anchor.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            reject_if_symlink(&cursor)?;
+        }
+        Ok(())
+    } else {
+        reject_if_symlink(target)
+    }
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {

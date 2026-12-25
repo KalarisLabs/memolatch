@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -108,6 +108,7 @@ pub fn handle_hook(
         ),
         HookEvent::Stop => handle_stop(
             vault,
+            env,
             harness_id,
             &input,
             cwd.as_deref(),
@@ -420,7 +421,7 @@ fn handle_post_tool(
         return Ok(HookOutput::default());
     }
 
-    let fingerprint = build_post_tool_fingerprint(input);
+    let fingerprint = post_tool_fingerprint_at(input, time::now_utc_ms());
     let dedup_key = compute_dedup_key(harness_id, session_id, HookEvent::PostTool, &fingerprint);
     if is_duplicate_hook_event(vault, &dedup_key)? {
         return Ok(HookOutput {
@@ -483,13 +484,14 @@ fn handle_post_tool(
 
 fn handle_stop(
     vault: &Vault,
+    env: &OsEnv,
     harness_id: HarnessId,
     input: &HookInput,
     cwd: Option<&Path>,
     session_id: Option<&str>,
     orchestrator: Option<&str>,
 ) -> Result<HookOutput> {
-    let summary_text = extract_stop_summary(input);
+    let summary_text = extract_stop_summary(input, env);
     let project = cwd.and_then(|dir| git::resolve_project(dir).ok());
     let head_sha = project
         .as_ref()
@@ -764,13 +766,20 @@ fn is_duplicate_hook_event(vault: &Vault, dedup_key: &str) -> Result<bool> {
     db.check_and_record_dedup(dedup_key, time::now_utc_ms())
 }
 
-fn build_post_tool_fingerprint(input: &HookInput) -> String {
+/// Computes the deterministic `PostTool` deduplication fingerprint at `now_ms`.
+///
+/// When `tool_use_id` is present, deduplicates strictly by exact `tool_use_id`.
+/// When `tool_use_id` is absent, buckets by a coarse 5-second UTC epoch window
+/// (`now_unix_secs / 5`) so concurrent/dual-fired hooks within the same turn
+/// deduplicate while identical commands run in later turns are still captured.
+pub fn post_tool_fingerprint_at(input: &HookInput, now_ms: i64) -> String {
     if let Some(ref tool_use_id) = input.tool_use_id
         && !tool_use_id.trim().is_empty()
     {
         return format!("tool_use:{}", tool_use_id.trim());
     }
 
+    let bucket = now_ms.div_euclid(5_000);
     let tool = input.tool_name.as_deref().unwrap_or("");
     let in_str = input
         .tool_input
@@ -780,8 +789,8 @@ fn build_post_tool_fingerprint(input: &HookInput) -> String {
         .tool_response
         .as_ref()
         .map_or_else(String::new, JsonValue::to_string);
-    let combined = format!("{tool}|{in_str}|{out_str}");
-    format!("tool_hash:{}", blake3_bytes(combined.as_bytes()))
+    let combined = format!("{tool}|{in_str}|{out_str}|b:{bucket}");
+    format!("tool_hash:{bucket}:{}", blake3_bytes(combined.as_bytes()))
 }
 
 fn build_stop_fingerprint(
@@ -994,7 +1003,7 @@ fn extract_response_text(resp: &JsonValue) -> String {
     }
 }
 
-fn extract_stop_summary(input: &HookInput) -> Option<String> {
+fn extract_stop_summary(input: &HookInput, env: &OsEnv) -> Option<String> {
     // Prefer `last_assistant_message` FIRST to eliminate Claude Code's #5790
     // transcript flush race condition.
     if let Some(msg) = input
@@ -1007,8 +1016,8 @@ fn extract_stop_summary(input: &HookInput) -> Option<String> {
     }
 
     if let Some(ref path) = input.transcript_path
-        && path.is_file()
-        && let Some(tail) = read_bounded_tail_utf8(path, MAX_TRANSCRIPT_TAIL_BYTES)
+        && let Some(allowed) = resolve_allowed_transcript_path(path, env)
+        && let Some(tail) = read_bounded_tail_utf8(&allowed, MAX_TRANSCRIPT_TAIL_BYTES)
     {
         let trimmed = tail.trim();
         if !trimmed.is_empty() {
@@ -1017,6 +1026,86 @@ fn extract_stop_summary(input: &HookInput) -> Option<String> {
     }
 
     None
+}
+
+fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<PathBuf> {
+    if candidate.to_string_lossy().contains('\0') {
+        return None;
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if !fs::metadata(&canonical).ok()?.is_file() {
+        return None;
+    }
+    if has_sensitive_path_component(&canonical) {
+        return None;
+    }
+
+    let mut allowed_roots = vec![
+        env.home.join(".claude"),
+        env.home.join(".codex"),
+        env.home.join(".gemini"),
+        env.home.join(".cursor"),
+        env.home.join(".grok"),
+        env.home.join(".factory"),
+        env.home.join(".devin"),
+        env.config_root().join("devin"),
+        env.xdg_config_home.join("devin"),
+        env.home.join(".qwen"),
+        env.home.join(".copilot"),
+        env.home.join(".omp"),
+        env.omp_agent_dir(),
+        env.home.join(".cline"),
+        env.home.join("Documents").join("Cline"),
+        env.goose_dir(),
+        env.xdg_config_home.join("goose"),
+        env.opencode_dir(),
+        env.xdg_config_home.join("opencode"),
+        env.dsh_dir(),
+        env.paseo_dir(),
+        env.home.join(".t3"),
+        env.home.join(".openhands"),
+        env.grok_dir(),
+    ];
+    allowed_roots.extend(env.claude_config_dirs());
+    allowed_roots.extend(env.codex_homes());
+
+    for root in allowed_roots {
+        if let Ok(canon_root) = fs::canonicalize(&root)
+            && !has_sensitive_path_component(&canon_root)
+            && canonical != canon_root
+            && canonical.starts_with(&canon_root)
+        {
+            return Some(canonical);
+        }
+    }
+
+    None
+}
+
+fn has_sensitive_path_component(path: &Path) -> bool {
+    let mut prev_is_config = false;
+    for comp in path.components() {
+        let Component::Normal(os_name) = comp else {
+            prev_is_config = false;
+            continue;
+        };
+        let lower = os_name.to_string_lossy().to_ascii_lowercase();
+        if matches!(lower.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube") {
+            return true;
+        }
+        if prev_is_config && lower == "gcloud" {
+            return true;
+        }
+        prev_is_config = matches!(lower.as_str(), ".config" | "config");
+    }
+    false
 }
 
 fn read_bounded_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {

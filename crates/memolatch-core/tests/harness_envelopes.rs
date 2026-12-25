@@ -5,7 +5,8 @@ use std::time::Instant;
 use memolatch_core::db::IndexDb;
 use memolatch_core::harness::{OsEnv, connect_harnesses};
 use memolatch_core::hooks::{
-    MAX_HOOK_STDIN_BYTES, handle_hook, parse_hook_input, render_hook_stdout, self_test_envelopes,
+    MAX_HOOK_STDIN_BYTES, handle_hook, parse_hook_input, post_tool_fingerprint_at,
+    render_hook_stdout, self_test_envelopes,
 };
 use memolatch_core::vault::{SaveRequest, Vault};
 use memolatch_core::{
@@ -167,7 +168,8 @@ fn claude_code_session_start_auto_adopt_post_tool_and_stop_last_assistant_messag
     assert!(body.contains("[REDACTED:"));
 
     // 4. Stop prefers `last_assistant_message` over a stale/unflushed `transcript_path` (#5790)
-    let stale_transcript = tmp.path().join("transcript.jsonl");
+    fs::create_dir_all(home.join(".claude/projects")).unwrap();
+    let stale_transcript = home.join(".claude/projects/transcript.jsonl");
     fs::write(&stale_transcript, "STALE_UNFLUSHED_TRANSCRIPT_LINE\n").unwrap();
     let stop_stdin = json!({
         "session_id": "claude-sess-1",
@@ -1033,4 +1035,223 @@ fn post_tool_fast_path_skips_sqlite_dedup_on_non_capturing_tools() {
     // Verify ZERO hook_dedup rows were written to SQLite for non-capturing tools!
     let ro = IndexDb::open_read_only(&vault.db_path()).unwrap();
     assert_eq!(ro.count_dedup_rows().unwrap(), 0);
+}
+
+#[test]
+fn stop_transcript_path_confines_to_harness_roots_and_blocks_sensitive_files() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".claude/projects")).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_fake_git_repo(&repo);
+
+    let vault = init_seeded_vault(&home.join(".memolatch"), &repo);
+    let env = OsEnv::for_test(home.clone());
+
+    // 1. Legitimate transcript strictly inside ~/.claude/ IS read when last_assistant_message is absent
+    let valid_transcript = home.join(".claude/projects/turn-1.jsonl");
+    fs::write(&valid_transcript, "Assistant verified SQLite migration.\n").unwrap();
+    let ok_out = handle_hook(
+        &vault,
+        &env,
+        HookEvent::Stop,
+        HarnessId::ClaudeCode,
+        &json!({
+            "session_id": "t-valid",
+            "cwd": repo.to_string_lossy(),
+            "transcript_path": valid_transcript.to_string_lossy()
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let (ev, body) = vault
+        .read_ref(ok_out.recorded_ref_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(ev.role, Role::Assistant);
+    assert!(body.contains("Assistant verified SQLite migration."));
+
+    // 2. Arbitrary file outside harness roots (e.g., /etc/passwd or sibling file) MUST be ignored
+    let outside_file = tmp.path().join("sensitive-outside.txt");
+    fs::write(&outside_file, "TOP_SECRET_OUTSIDE_CONTENT\n").unwrap();
+    for (idx, bad_path) in [
+        outside_file.to_string_lossy().into_owned(),
+        "/etc/passwd".to_owned(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = handle_hook(
+            &vault,
+            &env,
+            HookEvent::Stop,
+            HarnessId::ClaudeCode,
+            &json!({
+                "session_id": format!("t-outside-{idx}"),
+                "cwd": repo.to_string_lossy(),
+                "transcript_path": bad_path
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.recorded_ref_id.is_none(),
+            "untrusted transcript_path must never be copied into inbox/"
+        );
+    }
+
+    // 3. Sensitive ~/.ssh/id_rsa MUST be ignored
+    let fake_ssh = home.join(".ssh/id_rsa");
+    fs::write(&fake_ssh, "SSH_KEY_MATERIAL_SHOULD_NOT_BE_READ\n").unwrap();
+    let ssh_out = handle_hook(
+        &vault,
+        &env,
+        HookEvent::Stop,
+        HarnessId::ClaudeCode,
+        &json!({
+            "session_id": "t-ssh",
+            "cwd": repo.to_string_lossy(),
+            "transcript_path": fake_ssh.to_string_lossy()
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(ssh_out.recorded_ref_id.is_none());
+
+    // 4. Parent-dir traversal (`..`) MUST be ignored
+    let traversal = home.join(".claude/projects/../../.ssh/id_rsa");
+    let trav_out = handle_hook(
+        &vault,
+        &env,
+        HookEvent::Stop,
+        HarnessId::ClaudeCode,
+        &json!({
+            "session_id": "t-trav",
+            "cwd": repo.to_string_lossy(),
+            "transcript_path": traversal.to_string_lossy()
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(trav_out.recorded_ref_id.is_none());
+
+    // 5. Symlink inside ~/.claude escaping to an outside file MUST be ignored on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_path = home.join(".claude/projects/escape.jsonl");
+        symlink(&outside_file, &link_path).unwrap();
+        let sym_out = handle_hook(
+            &vault,
+            &env,
+            HookEvent::Stop,
+            HarnessId::ClaudeCode,
+            &json!({
+                "session_id": "t-symlink",
+                "cwd": repo.to_string_lossy(),
+                "transcript_path": link_path.to_string_lossy()
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            sym_out.recorded_ref_id.is_none(),
+            "symlink escaping harness transcript root must be rejected"
+        );
+    }
+}
+
+#[test]
+fn post_tool_dedup_uses_5s_bucket_without_tool_use_id_and_exact_with_id() {
+    let no_id_input = parse_hook_input(
+        &json!({
+            "session_id": "bucket-sess",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" },
+            "tool_response": { "exit_code": 0, "stdout": "ok" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Same 5-second UTC bucket -> identical fingerprint (dedups dual-fire within same turn)
+    let fp_t0 = post_tool_fingerprint_at(&no_id_input, 10_000);
+    let fp_t1 = post_tool_fingerprint_at(&no_id_input, 14_999);
+    assert_eq!(fp_t0, fp_t1);
+
+    // Next 5-second UTC bucket -> distinct fingerprint (captures repeated test run in later turn!)
+    let fp_next = post_tool_fingerprint_at(&no_id_input, 15_000);
+    assert_ne!(fp_t0, fp_next);
+
+    // With explicit tool_use_id -> exact dedup regardless of time bucket
+    let with_id_input = parse_hook_input(
+        &json!({
+            "session_id": "bucket-sess",
+            "tool_name": "Bash",
+            "tool_use_id": "tu-stable-123",
+            "tool_input": { "command": "cargo test" },
+            "tool_response": { "exit_code": 0, "stdout": "ok" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        post_tool_fingerprint_at(&with_id_input, 10_000),
+        post_tool_fingerprint_at(&with_id_input, 999_999)
+    );
+
+    // Live handle_hook deduplicates two rapid identical no-tool_use_id calls
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_fake_git_repo(&repo);
+    let vault = init_seeded_vault(&home.join(".memolatch"), &repo);
+    let env = OsEnv::for_test(home);
+
+    let payload = json!({
+        "session_id": "rapid-no-id",
+        "cwd": repo.to_string_lossy(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test --lib" },
+        "tool_response": { "exit_code": 0, "stdout": "passed" }
+    })
+    .to_string();
+
+    // Ensure both rapid calls cannot straddle a 5-second UTC bucket boundary in CI.
+    let offset_ms = memolatch_core::time::now_utc_ms().rem_euclid(5_000);
+    if offset_ms >= 4_200 {
+        let wait_ms = u64::try_from(5_050 - offset_ms).unwrap_or(900);
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+    }
+
+    let first = handle_hook(
+        &vault,
+        &env,
+        HookEvent::PostTool,
+        HarnessId::ClaudeCode,
+        &payload,
+        None,
+    )
+    .unwrap();
+    assert!(first.recorded_ref_id.is_some());
+    let second = handle_hook(
+        &vault,
+        &env,
+        HookEvent::PostTool,
+        HarnessId::ClaudeCode,
+        &payload,
+        None,
+    )
+    .unwrap();
+    assert!(second.suppressed);
+    assert!(second.recorded_ref_id.is_none());
 }

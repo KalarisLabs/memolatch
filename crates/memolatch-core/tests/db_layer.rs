@@ -1286,3 +1286,105 @@ fn active_listing_status_transitions_file_delete_and_memory_root_cascade() {
         )
         .expect("fts5 integrity after delete_memories_by_file");
 }
+
+#[test]
+fn session_confirmations_dedup_same_session_and_offset_expires_normalized() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db = IndexDb::open_read_write(&dir.path().join("wave4.sqlite")).expect("open");
+
+    // 1. Entry created in `sess-1` starts with confirm_count = 1 in entry_confirmations.
+    let mut adv = sample_memory(
+        "mem_adv_sess",
+        Scope::Global,
+        Lane::C,
+        "Advisory needing two sessions",
+        "Wait for second session before promotion.",
+    );
+    adv.confirmed_sessions = vec!["sess-1".to_string()];
+    db.upsert_memory(&adv).expect("upsert adv");
+
+    // Repeated confirm from SAME `sess-1` is idempotent: count stays 1, NOT promoted!
+    let (count1, was_new1, promoted1) = db
+        .record_session_confirmation(&adv.id, "sess-1", "2026-12-24T12:00:00Z", 2, false)
+        .expect("confirm same session");
+    assert_eq!(count1, 1);
+    assert!(!was_new1);
+    assert!(!promoted1);
+    assert_eq!(
+        db.get_memory_metrics(&adv.id).expect("metrics"),
+        Some((1, 0))
+    );
+
+    // Confirm from DISTINCT `sess-2` increments to 2 and promotes!
+    let (count2, was_new2, promoted2) = db
+        .record_session_confirmation(&adv.id, "sess-2", "2026-12-24T12:05:00Z", 2, false)
+        .expect("confirm second session");
+    assert_eq!(count2, 2);
+    assert!(was_new2);
+    assert!(promoted2);
+    let after = db.get_memory(&adv.id).expect("get").expect("exists");
+    assert_eq!(after.kind, EntryKind::Lesson);
+    assert_eq!(after.trust_tier, TrustTier::AgentConfirmed);
+
+    // 2. Read-only validate_lineage_edges detects cycles inside candidate batch without mutating DB.
+    let batch_cycle = vec![
+        LineageEdge {
+            from_id: "node_x".to_string(),
+            to_id: "node_y".to_string(),
+            relation: LineageRelation::DerivedFrom,
+            created_at: "2026-12-24T12:00:00Z".to_string(),
+        },
+        LineageEdge {
+            from_id: "node_y".to_string(),
+            to_id: "node_x".to_string(),
+            relation: LineageRelation::DerivedFrom,
+            created_at: "2026-12-24T12:00:00Z".to_string(),
+        },
+    ];
+    let err = db
+        .validate_lineage_edges(&batch_cycle)
+        .expect_err("batch cycle must fail read-only validation");
+    assert!(matches!(err, MemolatchError::CycleDetected(_)));
+    assert_eq!(
+        db.list_lineage_edges("node_x").expect("no ghost edges"),
+        Vec::new()
+    );
+
+    // 3. Non-UTC offset expires_at is normalized to canonical UTC in SQLite valid_to.
+    let mut past_offset = sample_memory(
+        "mem_exp_offset",
+        Scope::Global,
+        Lane::A,
+        "Past offset fact",
+        "Expired with +05:30 offset.",
+    );
+    past_offset.expires_at = Some("2020-01-01T05:30:00.500+05:30".to_string());
+    db.upsert_memory(&past_offset).expect("upsert past offset");
+
+    let stored_exp = db
+        .get_memory(&past_offset.id)
+        .expect("get")
+        .expect("exists")
+        .expires_at;
+    assert_eq!(stored_exp.as_deref(), Some("2020-01-01T00:00:00Z"));
+
+    // Default search excludes expired offset entry; history search flags Freshness::Expired.
+    let default_hits = db
+        .search_fts(&RecallQuery {
+            query: "Past offset fact".to_string(),
+            include_history: false,
+            ..RecallQuery::default()
+        })
+        .expect("default search");
+    assert_eq!(default_hits, Vec::new());
+
+    let hist_hits = db
+        .search_fts(&RecallQuery {
+            query: "Past offset fact".to_string(),
+            include_history: true,
+            ..RecallQuery::default()
+        })
+        .expect("hist search");
+    assert_eq!(hist_hits.len(), 1);
+    assert_eq!(hist_hits[0].effective_freshness, Freshness::Expired);
+}

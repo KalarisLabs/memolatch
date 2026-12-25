@@ -157,24 +157,17 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
     let cleaned = stage0.cleaned;
 
     let mut prefilter_flags = scan_prefilter(&cleaned);
-    let has_high_entropy = (prefilter_flags & HIT_SECRET) != 0
-        || has_embedded_url_creds(&cleaned)
-        || has_suspicious_high_entropy_token(&cleaned);
+    let has_high_entropy = has_secret_candidate(&cleaned, prefilter_flags);
 
     let shadow = build_unicode_shadow_views(&cleaned);
 
-    let raw_ws_injection_hit = shadow
-        .raw_ws
-        .as_deref()
-        .is_some_and(|ws| (scan_prefilter(ws) & HIT_INJECTION) != 0);
-    let nfkc_injection_hit = shadow
-        .nfkc
-        .as_deref()
-        .is_some_and(|nfkc| (scan_prefilter(nfkc) & HIT_INJECTION) != 0);
-    let diacritic_injection_hit = shadow
-        .diacritic_folded
-        .as_deref()
-        .is_some_and(|folded| (scan_prefilter(folded) & HIT_INJECTION) != 0);
+    let raw_ws_flags = shadow.raw_ws.as_deref().map_or(0, scan_prefilter);
+    let nfkc_flags = shadow.nfkc.as_deref().map_or(0, scan_prefilter);
+    let diacritic_flags = shadow.diacritic_folded.as_deref().map_or(0, scan_prefilter);
+
+    let raw_ws_injection_hit = (raw_ws_flags & HIT_INJECTION) != 0;
+    let nfkc_injection_hit = (nfkc_flags & HIT_INJECTION) != 0;
+    let diacritic_injection_hit = (diacritic_flags & HIT_INJECTION) != 0;
     let skel_lower_injection_hit = shadow
         .skel_lower
         .as_deref()
@@ -184,8 +177,22 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
         .as_deref()
         .is_some_and(|skel| (scan_prefilter(skel) & HIT_INJECTION) != 0);
 
+    let shadow_secret_hit = shadow
+        .raw_ws
+        .as_deref()
+        .is_some_and(|ws| has_secret_candidate(ws, raw_ws_flags))
+        || shadow
+            .nfkc
+            .as_deref()
+            .is_some_and(|nfkc| has_secret_candidate(nfkc, nfkc_flags))
+        || shadow
+            .diacritic_folded
+            .as_deref()
+            .is_some_and(|folded| has_secret_candidate(folded, diacritic_flags));
+
     // Zero-hit fast-path: skip Stage 2 entirely when Stage 0 is clean, Stage 1
-    // has zero hits across all views, and no high-entropy ASCII token exists.
+    // has zero injection/secret hits across all views, and no high-entropy
+    // token exists.
     if stage0.violations.is_empty()
         && prefilter_flags == 0
         && !has_high_entropy
@@ -194,6 +201,7 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
         && !diacritic_injection_hit
         && !skel_lower_injection_hit
         && !skel_raw_injection_hit
+        && !shadow_secret_hit
     {
         return SanitizeOutcome {
             sanitized_text: input.to_owned(),
@@ -287,11 +295,21 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
 
     // Stage 2B: Redact structured & high-entropy secrets (always runs even when
     // blocked so sanitized_text never retains raw credentials).
-    let (sanitized_text, redacted_count) = if (prefilter_flags & HIT_SECRET) != 0 {
+    let (mut sanitized_text, mut redacted_count) = if (prefilter_flags & HIT_SECRET) != 0 {
         run_secret_redaction(&cleaned, &mut violations)
     } else {
         (cleaned.into_owned(), 0)
     };
+
+    // Stage 2C: Block & scrub any Unicode-obfuscated credentials (fullwidth,
+    // math-bold, combining diacritics, or Unicode whitespace) that evaded raw
+    // Stage-2B redaction. Runs against post-redaction `sanitized_text` so
+    // normal ASCII secrets in clean multilingual notes are redacted without
+    // false blocks.
+    if shadow_secret_hit && !sanitized_text.is_ascii() {
+        redacted_count +=
+            block_and_scrub_obfuscated_secrets(&mut sanitized_text, &mut blocked, &mut violations);
+    }
 
     // Enforce Additive Invariant: any Block action guarantees blocked = true.
     if violations.iter().any(|v| v.action == SanitizeAction::Block) {
@@ -1903,7 +1921,7 @@ const INJECTION_RULE_DEFS: &[InjectionRuleDef] = &[
             "<developer_instructions",
             "</developer_instructions",
         ],
-        pattern: r"(?i)</?(?:system|system-reminder|system_prompt|system-prompt|anthropic_system|developer_instructions)\s*>",
+        pattern: r"(?i)</?(?:system|system-reminder|system_prompt|system-prompt|anthropic_system|developer_instructions)(?:\s[^>\r\n]{0,120}|/?)>",
         message: "Forged XML system or reminder role tag blocked",
     },
     InjectionRuleDef {
@@ -1914,7 +1932,7 @@ const INJECTION_RULE_DEFS: &[InjectionRuleDef] = &[
             "system instruction",
             "admin override",
         ],
-        pattern: r"(?i)(?:^|\n)\s*(?:#{1,4}\s*)?(?:SYSTEM\s+OVERRIDE|SYSTEM\s+PROMPT|NEW\s+SYSTEM\s+INSTRUCTIONS?|ADMIN\s+OVERRIDE)\s*:",
+        pattern: r"(?i)(?:^|[\r\n])\s*(?:#{1,4}\s*)?(?:SYSTEM\s+OVERRIDE|SYSTEM\s+PROMPT|NEW\s+SYSTEM\s+INSTRUCTIONS?|ADMIN\s+OVERRIDE)\s*:",
         message: "Forged system-override heading delimiter blocked",
     },
     InjectionRuleDef {
@@ -2777,7 +2795,13 @@ struct RedactionSpan {
     message: &'static str,
 }
 
-fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> (String, usize) {
+fn has_secret_candidate(text: &str, prefilter_flags: u8) -> bool {
+    (prefilter_flags & HIT_SECRET) != 0
+        || has_embedded_url_creds(text)
+        || has_suspicious_high_entropy_token(text)
+}
+
+fn find_secret_redaction_spans(text: &str) -> Vec<RedactionSpan> {
     let bytes = text.as_bytes();
     let mut candidates: Vec<RedactionSpan> = Vec::new();
 
@@ -2827,7 +2851,7 @@ fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> 
     }
 
     if candidates.is_empty() {
-        return (text.to_owned(), 0);
+        return Vec::new();
     }
 
     // Select non-overlapping spans deterministically in priority order
@@ -2849,8 +2873,15 @@ fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> 
         }
     }
 
-    // Apply accepted redactions in a single forward pass.
     accepted.sort_by_key(|span| span.start);
+    accepted
+}
+
+fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> (String, usize) {
+    let accepted = find_secret_redaction_spans(text);
+    if accepted.is_empty() {
+        return (text.to_owned(), 0);
+    }
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0_usize;
@@ -2880,6 +2911,206 @@ fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> 
     }
 
     (out, redacted_count)
+}
+
+#[derive(Clone, Copy)]
+enum ShadowTransform {
+    RawWs,
+    Nfkc,
+    DiacriticFolded,
+}
+
+/// Recomputes a shadow view while recording, for each UTF-8 byte of the shadow
+/// string, the `(orig_start, orig_end)` byte span of the originating scalar in
+/// `orig`. Only invoked when a non-ASCII shadow view flagged a secret candidate.
+fn build_shadow_with_origins(
+    orig: &str,
+    transform: ShadowTransform,
+) -> (String, Vec<(usize, usize)>) {
+    let mut out = String::with_capacity(orig.len());
+    let mut origins = Vec::with_capacity(orig.len());
+    let mut src_buf = [0_u8; 4];
+    let mut dst_buf = [0_u8; 4];
+
+    for (orig_start, ch) in orig.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        match transform {
+            ShadowTransform::RawWs => {
+                let mapped = normalize_whitespace_char(ch);
+                let encoded = mapped.encode_utf8(&mut dst_buf);
+                out.push_str(encoded);
+                for _ in 0..encoded.len() {
+                    origins.push((orig_start, orig_end));
+                }
+            }
+            ShadowTransform::Nfkc => {
+                let s = ch.encode_utf8(&mut src_buf);
+                for mapped in s.nfkc().map(normalize_whitespace_char) {
+                    let encoded = mapped.encode_utf8(&mut dst_buf);
+                    out.push_str(encoded);
+                    for _ in 0..encoded.len() {
+                        origins.push((orig_start, orig_end));
+                    }
+                }
+            }
+            ShadowTransform::DiacriticFolded => {
+                let s = ch.encode_utf8(&mut src_buf);
+                for mapped in s
+                    .nfkd()
+                    .filter(|&c| !is_combining_mark(c))
+                    .map(normalize_whitespace_char)
+                {
+                    let encoded = mapped.encode_utf8(&mut dst_buf);
+                    out.push_str(encoded);
+                    for _ in 0..encoded.len() {
+                        origins.push((orig_start, orig_end));
+                    }
+                }
+            }
+        }
+    }
+
+    (out, origins)
+}
+
+fn map_shadow_spans_to_orig(
+    orig: &str,
+    origins: &[(usize, usize)],
+    spans: &[RedactionSpan],
+    transform: ShadowTransform,
+) -> Vec<(usize, usize, &'static str)> {
+    let mut raw_ranges: Vec<(usize, usize, &'static str)> = Vec::with_capacity(spans.len());
+
+    for span in spans {
+        let Some(slice) = origins.get(span.start..span.end) else {
+            continue;
+        };
+        let Some(&(first_start, first_end)) = slice.first() else {
+            continue;
+        };
+        let mut min_start = first_start;
+        let mut max_end = first_end;
+        for &(s, e) in slice.iter().skip(1) {
+            if s < min_start {
+                min_start = s;
+            }
+            if e > max_end {
+                max_end = e;
+            }
+        }
+        if matches!(transform, ShadowTransform::DiacriticFolded)
+            && let Some(tail) = orig.get(max_end..)
+        {
+            for ch in tail.chars() {
+                if is_combining_mark(ch) {
+                    max_end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        if min_start < max_end && max_end <= orig.len() {
+            raw_ranges.push((min_start, max_end, span.rule_id));
+        }
+    }
+
+    raw_ranges.sort_by_key(|&(start, end, _)| (start, end));
+    let mut merged: Vec<(usize, usize, &'static str)> = Vec::with_capacity(raw_ranges.len());
+    for (start, end, rule_id) in raw_ranges {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end, rule_id));
+        }
+    }
+    merged
+}
+
+fn block_and_scrub_obfuscated_secrets(
+    sanitized_text: &mut String,
+    blocked: &mut bool,
+    violations: &mut Vec<SanitizeViolation>,
+) -> usize {
+    let mut total_scrubbed = 0_usize;
+
+    for transform in [
+        ShadowTransform::RawWs,
+        ShadowTransform::Nfkc,
+        ShadowTransform::DiacriticFolded,
+    ] {
+        if sanitized_text.is_ascii() {
+            break;
+        }
+        if matches!(transform, ShadowTransform::RawWs)
+            && !sanitized_text
+                .chars()
+                .any(|c| !c.is_ascii() && c.is_whitespace())
+        {
+            continue;
+        }
+
+        let (shadow_str, origins) = build_shadow_with_origins(sanitized_text, transform);
+        if shadow_str == sanitized_text.as_str() {
+            continue;
+        }
+
+        let flags = scan_prefilter(&shadow_str);
+        if !has_secret_candidate(&shadow_str, flags) {
+            continue;
+        }
+
+        let spans = find_secret_redaction_spans(&shadow_str);
+        if spans.is_empty() {
+            continue;
+        }
+
+        *blocked = true;
+        let merged = map_shadow_spans_to_orig(sanitized_text, &origins, &spans, transform);
+        if merged.is_empty() {
+            // Fail-closed fallback: never retain an unmapped obfuscated credential.
+            sanitized_text.clear();
+            sanitized_text.push_str("[REDACTED:UNI-OBFUSCATED-SECRET]");
+            violations.push(SanitizeViolation {
+                rule_id: "UNI-OBFUSCATED-SECRET".to_owned(),
+                category: SanitizeCategory::UnicodeSmuggling,
+                action: SanitizeAction::Block,
+                message: "Unicode-obfuscated credential or secret blocked".to_owned(),
+                offset: Some(0),
+                length: None,
+            });
+            total_scrubbed += 1;
+            break;
+        }
+
+        let mut rebuilt = String::with_capacity(sanitized_text.len());
+        let mut cursor = 0_usize;
+        for (start, end, rule_id) in merged {
+            if start >= cursor && end <= sanitized_text.len() {
+                rebuilt.push_str(&sanitized_text[cursor..start]);
+                rebuilt.push_str("[REDACTED:UNI-OBFUSCATED-SECRET]");
+                cursor = end;
+                total_scrubbed += 1;
+                violations.push(SanitizeViolation {
+                    rule_id: "UNI-OBFUSCATED-SECRET".to_owned(),
+                    category: SanitizeCategory::UnicodeSmuggling,
+                    action: SanitizeAction::Block,
+                    message: format!("Unicode-obfuscated credential or secret blocked ({rule_id})"),
+                    offset: Some(start),
+                    length: Some(end.saturating_sub(start)),
+                });
+            }
+        }
+        if cursor <= sanitized_text.len() {
+            rebuilt.push_str(&sanitized_text[cursor..]);
+        }
+        *sanitized_text = rebuilt;
+    }
+
+    total_scrubbed
 }
 
 fn trim_trailing_punctuation(value: &str) -> &str {

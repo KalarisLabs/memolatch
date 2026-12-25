@@ -676,3 +676,166 @@ fn recall_accepts_hyphen_prefixed_queries_without_double_dash() {
         "expected hyphen-prefixed `-foo` query to succeed without CLI flag parse error"
     );
 }
+
+#[test]
+fn hook_unknown_harness_fails_open_with_empty_json() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = tmp.path().join("vault");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let out = run_json(
+        memolatch_cmd(&home, &vault, &repo)
+            .args(["hook", "post-tool", "--harness", "unknown-future-agent"])
+            .write_stdin(r#"{"toolName":"Bash","toolInput":{"command":"cargo test"}}"#),
+    );
+    assert_eq!(out, serde_json::json!({}));
+}
+
+#[test]
+fn supersede_rejects_cross_project_and_allows_global() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = tmp.path().join("vault");
+    let repo_a = tmp.path().join("repo-alpha");
+    let repo_b = tmp.path().join("repo-beta");
+    fs::create_dir_all(&home).unwrap();
+    init_sample_git_repo(&repo_a);
+    init_sample_git_repo(&repo_b);
+
+    memolatch_cmd(&home, &vault, &repo_a)
+        .args(["init", "--no-connect"])
+        .assert()
+        .success();
+
+    let proj_entry = run_json(memolatch_cmd(&home, &vault, &repo_a).args([
+        "save",
+        "--lane",
+        "decision",
+        "--text",
+        "Repo alpha uses strict feature gating.",
+        "--json",
+    ]));
+    let proj_id = proj_entry["id"].as_str().unwrap().to_string();
+
+    // Superseding Repo A's entry while cwd is Repo B MUST fail with InvalidInput (exit 4)
+    memolatch_cmd(&home, &vault, &repo_b)
+        .args([
+            "supersede",
+            &proj_id,
+            "--text",
+            "Should not move alpha decision into beta.",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("different repository"));
+
+    // Passing --repo <repo_a> from cwd <repo_b> succeeds cleanly in Repo A
+    let proj_replacement = run_json(memolatch_cmd(&home, &vault, &repo_b).args([
+        "supersede",
+        &proj_id,
+        "--repo",
+        repo_a.to_str().unwrap(),
+        "--text",
+        "Repo alpha uses strict feature gating and locked builds.",
+        "--json",
+    ]));
+    assert_eq!(proj_replacement["project_id"], proj_entry["project_id"]);
+    assert_eq!(proj_replacement["supersedes_id"], proj_id);
+
+    // Global supersession continues to work regardless of cwd
+    let global_entry = run_json(memolatch_cmd(&home, &vault, &repo_a).args([
+        "save",
+        "--lane",
+        "preference",
+        "--scope",
+        "global",
+        "--text",
+        "Prefer short commit subjects.",
+        "--json",
+    ]));
+    let global_id = global_entry["id"].as_str().unwrap().to_string();
+    let global_replacement = run_json(memolatch_cmd(&home, &vault, &repo_b).args([
+        "supersede",
+        &global_id,
+        "--text",
+        "Prefer conventional commit subjects under 72 chars.",
+        "--json",
+    ]));
+    assert_eq!(global_replacement["scope"], "global");
+    assert_eq!(global_replacement["supersedes_id"], global_id);
+}
+
+#[test]
+fn save_and_supersede_reject_contradictory_lane_and_kind() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = tmp.path().join("vault");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_sample_git_repo(&repo);
+
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["init", "--no-connect"])
+        .assert()
+        .success();
+
+    // Contradictory --lane fact --kind advisory -> exit 4
+    memolatch_cmd(&home, &vault, &repo)
+        .args([
+            "save",
+            "--lane",
+            "fact",
+            "--kind",
+            "advisory",
+            "--text",
+            "Must not masquerade advisory as Lane A fact.",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("contradictory"));
+
+    // Contradictory --lane advisory --kind fact -> exit 4
+    memolatch_cmd(&home, &vault, &repo)
+        .args([
+            "save",
+            "--lane",
+            "advisory",
+            "--kind",
+            "fact",
+            "--text",
+            "Must not save fact under Lane C.",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("contradictory"));
+
+    // Compatible --lane B --kind preference -> succeeds
+    let pref = run_json(memolatch_cmd(&home, &vault, &repo).args([
+        "save",
+        "--lane",
+        "B",
+        "--kind",
+        "preference",
+        "--text",
+        "Compatible lane B preference.",
+        "--json",
+    ]));
+    let pref_id = pref["id"].as_str().unwrap().to_string();
+
+    // Superseding a Lane B entry with --kind fact (without switching lane) -> exit 4
+    memolatch_cmd(&home, &vault, &repo)
+        .args([
+            "supersede",
+            &pref_id,
+            "--kind",
+            "fact",
+            "--text",
+            "Contradictory kind on supersede.",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicate::str::contains("contradictory"));
+}

@@ -451,7 +451,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Open => cmd_open(vault_override),
         Command::Uninstall(args) => cmd_uninstall(vault_override, &args),
         Command::Info(args) => cmd_info(vault_override, &args),
-        Command::Hook(args) => cmd_hook(vault_override, args),
+        Command::Hook(args) => Ok(cmd_hook(vault_override, args)),
     }
 }
 
@@ -826,6 +826,63 @@ fn detect_orchestrator_and_session(
     (orchestrator, session)
 }
 
+fn validate_lane_and_kind(lane: Lane, kind: EntryKind) -> Result<()> {
+    let expected = kind.default_lane();
+    if lane != expected {
+        return Err(MemolatchError::InvalidInput(format!(
+            "contradictory --lane '{lane}' and --kind '{kind}' (kind '{kind}' belongs to Lane {expected})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_supersede_target(
+    vault: &Vault,
+    old_id: &str,
+    scope: Scope,
+    repo_dir: Option<&Path>,
+) -> Result<()> {
+    let prior = {
+        let ro = IndexDb::open_read_only(&vault.db_path())?;
+        ro.get_memory(old_id)?
+    };
+    let Some(old) = prior else {
+        return Ok(());
+    };
+    match old.scope {
+        Scope::Project => {
+            if scope != Scope::Project {
+                return Err(MemolatchError::InvalidInput(format!(
+                    "cannot supersede project entry '{old_id}' with a global-scoped entry"
+                )));
+            }
+            let dir = repo_dir.ok_or_else(|| {
+                MemolatchError::InvalidInput(format!(
+                    "superseding project entry '{old_id}' requires --repo or a valid current directory"
+                ))
+            })?;
+            let resolved = git::resolve_project(dir)?;
+            if old.project_id.as_deref() != Some(resolved.project_id.as_str()) {
+                return Err(MemolatchError::InvalidInput(format!(
+                    "cannot supersede project entry '{old_id}' (project '{}', id '{}') from different repository ('{}', id '{}'); pass --repo for the original repository",
+                    old.project_slug.as_deref().unwrap_or("unknown"),
+                    old.project_id.as_deref().unwrap_or("unknown"),
+                    resolved.slug,
+                    resolved.project_id,
+                )));
+            }
+        }
+        Scope::Global => {
+            if scope != Scope::Global {
+                return Err(MemolatchError::InvalidInput(format!(
+                    "cannot supersede global entry '{old_id}' with a project-scoped entry"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_save(vault_override: Option<&Path>, args: SaveArgs) -> Result<ExitCode> {
     let root = vault::resolve_vault_root(vault_override)?;
     let vault = Vault::open(root)?;
@@ -835,6 +892,7 @@ fn cmd_save(vault_override: Option<&Path>, args: SaveArgs) -> Result<ExitCode> {
         Some(raw) => EntryKind::from_str(&raw)?,
         None => default_kind,
     };
+    validate_lane_and_kind(lane, kind)?;
     let (title, body) = resolve_title_and_body(args.title, args.body, args.text)?;
 
     let mut anchors = Vec::with_capacity(args.anchors.len());
@@ -843,6 +901,9 @@ fn cmd_save(vault_override: Option<&Path>, args: SaveArgs) -> Result<ExitCode> {
     }
 
     let (scope, repo_dir) = resolve_save_scope(args.scope.as_deref(), args.repo, kind)?;
+    if let Some(ref old_id) = args.supersedes {
+        validate_supersede_target(&vault, old_id, scope, repo_dir.as_deref())?;
+    }
     let (orchestrator, session_id) = detect_orchestrator_and_session(args.session);
     let harness = args.harness.unwrap_or_else(|| "cli".to_string());
     let (source_system, role) = match lane {
@@ -965,6 +1026,7 @@ fn cmd_supersede(vault_override: Option<&Path>, args: SupersedeArgs) -> Result<E
         Some(ref raw) => EntryKind::from_str(raw)?,
         None => default_kind,
     };
+    validate_lane_and_kind(lane, kind)?;
 
     let (title, body) = resolve_title_and_body(args.title, args.body, args.text)?;
 
@@ -986,6 +1048,8 @@ fn cmd_supersede(vault_override: Option<&Path>, args: SupersedeArgs) -> Result<E
     } else {
         resolve_save_scope(None, args.repo, kind)?
     };
+
+    validate_supersede_target(&vault, &args.old_id, scope, repo_dir.as_deref())?;
 
     let mut anchors = Vec::with_capacity(args.anchors.len());
     for raw in &args.anchors {
@@ -1447,10 +1511,7 @@ fn open_in_os(path: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        ProcessCommand::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()?;
+        ProcessCommand::new("explorer.exe").arg(path).spawn()?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1516,7 +1577,7 @@ fn cmd_info(vault_override: Option<&Path>, args: &InfoArgs) -> Result<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
+fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> ExitCode {
     let (event, harness_raw) = match args.event {
         HookSubcommand::SessionStart(h) => (HookEvent::SessionStart, h.harness),
         HookSubcommand::PrePrompt(h) => (HookEvent::PrePrompt, h.harness),
@@ -1526,14 +1587,25 @@ fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
         HookSubcommand::PreCompact(h) => (HookEvent::PreCompact, h.harness),
     };
 
-    let harness_id = HarnessId::from_str(&harness_raw)?;
+    let harness_id = match HarnessId::from_str(&harness_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("memolatch hook warning: {err}; failing open");
+            println!("{{}}");
+            return ExitCode::SUCCESS;
+        }
+    };
 
     // Strictly bounded 4 MiB stdin read so malicious/runaway hook payloads cannot OOM.
     let limit = u64::try_from(hooks::MAX_HOOK_STDIN_BYTES)
         .unwrap_or(4 * 1024 * 1024)
         .saturating_add(1);
     let mut raw_bytes = Vec::new();
-    io::stdin().lock().take(limit).read_to_end(&mut raw_bytes)?;
+    if let Err(err) = io::stdin().lock().take(limit).read_to_end(&mut raw_bytes) {
+        eprintln!("memolatch hook warning: failed reading stdin ({err}); failing open");
+        println!("{{}}");
+        return ExitCode::SUCCESS;
+    }
 
     if raw_bytes.len() > hooks::MAX_HOOK_STDIN_BYTES {
         eprintln!(
@@ -1541,7 +1613,7 @@ fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
             hooks::MAX_HOOK_STDIN_BYTES
         );
         println!("{{}}");
-        return Ok(ExitCode::SUCCESS);
+        return ExitCode::SUCCESS;
     }
 
     let raw_stdin = match String::from_utf8(raw_bytes) {
@@ -1549,7 +1621,7 @@ fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
         Err(err) => {
             eprintln!("memolatch hook warning: non-UTF-8 stdin ({err}); ignoring");
             println!("{{}}");
-            return Ok(ExitCode::SUCCESS);
+            return ExitCode::SUCCESS;
         }
     };
 
@@ -1558,7 +1630,7 @@ fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
         Err(err) => {
             eprintln!("memolatch hook warning: {err}");
             println!("{{}}");
-            return Ok(ExitCode::SUCCESS);
+            return ExitCode::SUCCESS;
         }
     };
 
@@ -1567,7 +1639,7 @@ fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
         Err(err) => {
             eprintln!("memolatch hook warning: {err}");
             println!("{{}}");
-            return Ok(ExitCode::SUCCESS);
+            return ExitCode::SUCCESS;
         }
     };
 
@@ -1576,21 +1648,27 @@ fn cmd_hook(vault_override: Option<&Path>, args: HookArgs) -> Result<ExitCode> {
         Err(err) => {
             eprintln!("memolatch hook warning: {err}");
             println!("{{}}");
-            return Ok(ExitCode::SUCCESS);
+            return ExitCode::SUCCESS;
         }
     };
 
     let bin = current_binary_path();
     match hooks::handle_hook(&vault, &env, event, harness_id, &raw_stdin, Some(&bin)) {
-        Ok(output) => {
-            let rendered = hooks::render_hook_stdout(harness_id, event, &output)?;
-            println!("{rendered}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(output) => match hooks::render_hook_stdout(harness_id, event, &output) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("memolatch hook warning: {err}");
+                println!("{{}}");
+                ExitCode::SUCCESS
+            }
+        },
         Err(err) => {
             eprintln!("memolatch hook warning: {err}");
             println!("{{}}");
-            Ok(ExitCode::SUCCESS)
+            ExitCode::SUCCESS
         }
     }
 }

@@ -6,8 +6,8 @@ use memolatch_core::harness::{
     ANTIGRAVITY_HOOK_NAMESPACE, GLOBAL_RULES_BLOCK, KALKI_RULE_ID, MAX_RULES_BLOCK_TOKENS, OsEnv,
     RULES_END_MARKER, RULES_START_MARKER, auto_adopt_new_harnesses,
     check_coexistence_and_harnesses, connect_harnesses, detect_installed_harnesses,
-    extract_command_executable, format_hook_command, is_memolatch_hook_command,
-    load_managed_manifest, save_managed_manifest, uninstall_managed,
+    extract_command_executable, format_hook_command, format_hook_command_for_os,
+    is_memolatch_hook_command, load_managed_manifest, save_managed_manifest, uninstall_managed,
 };
 use memolatch_core::markdown::estimate_tokens;
 use memolatch_core::{
@@ -56,13 +56,15 @@ fn detect_all_tier1_tier2_harnesses_and_orchestrators() {
     let home = tmp.path().join("home");
     let env = OsEnv::for_test(home.clone());
 
+    let cfg_root = env.config_root();
+
     let dirs_to_create = [
         home.join(".claude"),
         home.join(".codex"),
         home.join(".gemini"),
         home.join(".grok"),
         home.join(".cursor"),
-        home.join(".config/opencode"),
+        cfg_root.join("opencode"),
         home.join(".copilot"),
         home.join(".qwen"),
         home.join(".devin"),
@@ -72,9 +74,9 @@ fn detect_all_tier1_tier2_harnesses_and_orchestrators() {
         home.join(".omp"),
         home.join(".cline"),
         home.join(".roo"),
-        home.join(".config/goose"),
-        home.join(".config/amp"),
-        home.join(".config/kalki"),
+        cfg_root.join("goose"),
+        cfg_root.join("amp"),
+        cfg_root.join("kalki"),
         home.join(".junie"),
         home.join(".t3"),
         home.join(".paseo"),
@@ -302,9 +304,10 @@ fn preserves_user_hooks_rules_and_harness_specific_schemas() {
     .unwrap();
 
     // 9. Kalki-Code (deny-first policy!)
-    fs::create_dir_all(home.join(".config/kalki")).unwrap();
+    let cfg_root = env.config_root();
+    fs::create_dir_all(cfg_root.join("kalki")).unwrap();
     fs::write(
-        home.join(".config/kalki/policy.toml"),
+        cfg_root.join("kalki/policy.toml"),
         r#"default_action = "deny"
 
 [[rules]]
@@ -338,9 +341,9 @@ commands = ["sudo"]
 
     // 11. DSH, OpenCode, Goose, Amp, Cline
     fs::create_dir_all(home.join(".dsh")).unwrap();
-    fs::create_dir_all(home.join(".config/opencode")).unwrap();
-    fs::create_dir_all(home.join(".config/goose")).unwrap();
-    fs::create_dir_all(home.join(".config/amp")).unwrap();
+    fs::create_dir_all(cfg_root.join("opencode")).unwrap();
+    fs::create_dir_all(cfg_root.join("goose")).unwrap();
+    fs::create_dir_all(cfg_root.join("amp")).unwrap();
     fs::create_dir_all(home.join(".cline")).unwrap();
 
     // Connect all detected harnesses
@@ -352,7 +355,7 @@ commands = ["sudo"]
     assert_real_skill_file(&home.join(".claude/skills/memolatch/SKILL.md"));
     assert_real_skill_file(&home.join(".gemini/config/skills/memolatch/SKILL.md"));
     assert_real_skill_file(&home.join(".cline/skills/memolatch/SKILL.md"));
-    assert_real_skill_file(&home.join(".config/agents/skills/memolatch/SKILL.md"));
+    assert_real_skill_file(&cfg_root.join("agents/skills/memolatch/SKILL.md"));
     assert_real_skill_file(&home.join(".omp/agent/skills/memolatch/SKILL.md"));
 
     // Verify Claude Code hooks & rules preserved + wired
@@ -413,7 +416,8 @@ commands = ["sudo"]
     assert!(
         paths
             .iter()
-            .any(|v| v.as_str() == Some(home.join(".agents/skills").to_string_lossy().as_ref()))
+            .any(|v| v.as_str()
+                == Some(env.canonical_agents_skills_dir().to_string_lossy().as_ref()))
     );
 
     // Verify Cursor flat hooks + version: 1 + preserved user hook
@@ -504,7 +508,7 @@ commands = ["sudo"]
     );
 
     // Verify Kalki-Code allow-memolatch placed STRICTLY AFTER all deny rules!
-    let kalki = read_toml(&home.join(".config/kalki/policy.toml"));
+    let kalki = read_toml(&cfg_root.join("kalki/policy.toml"));
     assert_eq!(kalki["default_action"].as_str(), Some("deny"));
     let rules = kalki["rules"].as_array().unwrap();
     assert_eq!(rules.len(), 4);
@@ -537,17 +541,17 @@ commands = ["sudo"]
             .contains(RULES_START_MARKER)
     );
     assert!(
-        fs::read_to_string(home.join(".config/opencode/AGENTS.md"))
+        fs::read_to_string(cfg_root.join("opencode/AGENTS.md"))
             .unwrap()
             .contains(RULES_START_MARKER)
     );
     assert!(
-        fs::read_to_string(home.join(".config/goose/.goosehints"))
+        fs::read_to_string(cfg_root.join("goose/.goosehints"))
             .unwrap()
             .contains(RULES_START_MARKER)
     );
     assert!(
-        fs::read_to_string(home.join(".config/amp/AGENTS.md"))
+        fs::read_to_string(cfg_root.join("amp/AGENTS.md"))
             .unwrap()
             .contains(RULES_START_MARKER)
     );
@@ -635,7 +639,7 @@ fn idempotent_double_connect_produces_zero_duplicates() {
     }
 
     // Zero duplicate Kalki rules
-    let kalki = read_toml(&home.join(".config/kalki/policy.toml"));
+    let kalki = read_toml(&env.config_root().join("kalki").join("policy.toml"));
     let ml_rules: Vec<_> = kalki["rules"]
         .as_array()
         .unwrap()
@@ -653,6 +657,7 @@ fn auto_adopt_detects_and_wires_newly_installed_harnesses() {
     fs::create_dir_all(&vault).unwrap();
     let bin = create_fake_binary(tmp.path(), "memolatch");
     let env = OsEnv::for_test(home.clone());
+    let cfg_root = env.config_root();
 
     // Initially only Claude Code exists
     fs::create_dir_all(home.join(".claude")).unwrap();
@@ -667,7 +672,7 @@ fn auto_adopt_detects_and_wires_newly_installed_harnesses() {
     // User later installs Cursor, Oh-My-Pi, and Kalki-Code
     fs::create_dir_all(home.join(".cursor")).unwrap();
     fs::create_dir_all(home.join(".omp/agent")).unwrap();
-    fs::create_dir_all(home.join(".config/kalki")).unwrap();
+    fs::create_dir_all(cfg_root.join("kalki")).unwrap();
 
     let adopted = auto_adopt_new_harnesses(&env, &vault, &bin).unwrap();
     assert!(adopted.contains(&HarnessId::Cursor));
@@ -681,7 +686,7 @@ fn auto_adopt_detects_and_wires_newly_installed_harnesses() {
             .unwrap()
             .contains(RULES_START_MARKER)
     );
-    assert!(home.join(".config/kalki/policy.toml").is_file());
+    assert!(cfg_root.join("kalki/policy.toml").is_file());
 
     // Subsequent run is a no-op
     let adopted_again = auto_adopt_new_harnesses(&env, &vault, &bin).unwrap();
@@ -716,6 +721,7 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
 
     let bin = create_fake_binary(tmp.path(), "memolatch");
     let env = OsEnv::for_test(home.clone());
+    let cfg_root = env.config_root();
 
     // Pre-existing user files
     fs::create_dir_all(home.join(".claude")).unwrap();
@@ -755,9 +761,9 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
     )
     .unwrap();
 
-    fs::create_dir_all(home.join(".config/kalki")).unwrap();
+    fs::create_dir_all(cfg_root.join("kalki")).unwrap();
     fs::write(
-        home.join(".config/kalki/policy.toml"),
+        cfg_root.join("kalki/policy.toml"),
         "[[rules]]\nid = \"deny-rm\"\naction = \"deny\"\ntools = [\"bash\"]\ncommands = [\"rm\"]\n",
     )
     .unwrap();
@@ -774,7 +780,7 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
     fs::create_dir_all(home.join(".qwen")).unwrap();
     fs::create_dir_all(home.join(".copilot")).unwrap();
     fs::create_dir_all(home.join(".cline")).unwrap();
-    fs::create_dir_all(home.join(".config/amp")).unwrap();
+    fs::create_dir_all(cfg_root.join("amp")).unwrap();
 
     // Connect TWICE to verify created_by_memolatch is preserved across re-connects!
     connect_harnesses(&env, &vault, &bin, &[]).unwrap();
@@ -794,11 +800,7 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
             .exists()
     );
     assert!(!home.join(".cline/skills/memolatch/SKILL.md").exists());
-    assert!(
-        !home
-            .join(".config/agents/skills/memolatch/SKILL.md")
-            .exists()
-    );
+    assert!(!cfg_root.join("agents/skills/memolatch/SKILL.md").exists());
     assert!(!home.join(".omp/agent/skills/memolatch/SKILL.md").exists());
 
     // MemoLatch-created-only hook & rules files cleanly deleted
@@ -832,7 +834,7 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
     assert_eq!(agy_skills["skillPaths"], json!(["/user/skills"]));
 
     // Pre-existing Kalki deny-rm preserved, allow-memolatch removed
-    let kalki = read_toml(&home.join(".config/kalki/policy.toml"));
+    let kalki = read_toml(&cfg_root.join("kalki/policy.toml"));
     let rules = kalki["rules"].as_array().unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0]["id"].as_str(), Some("deny-rm"));
@@ -1258,6 +1260,19 @@ fn refuses_symlink_escape_when_installing_skills() {
         "expected PathTraversal when skills/memolatch is a symlink, got {err3:?}"
     );
     assert!(!outside_dir.join("SKILL.md").exists());
+
+    // Also reject a symlinked ancestor directory (`~/.agents -> outside_dir`) BEFORE create_dir_all (Qodo #11)
+    let home4 = tmp.path().join("home4");
+    let vault4 = home4.join(".memolatch");
+    fs::create_dir_all(&vault4).unwrap();
+    symlink(&outside_dir, home4.join(".agents")).unwrap();
+    let env4 = OsEnv::for_test(home4);
+    let err4 = connect_harnesses(&env4, &vault4, &bin, &[HarnessId::Generic]).unwrap_err();
+    assert!(
+        matches!(err4, MemolatchError::PathTraversal(_)),
+        "expected PathTraversal when ~/.agents ancestor is a symlink, got {err4:?}"
+    );
+    assert!(!outside_dir.join("skills/memolatch/SKILL.md").exists());
 }
 
 #[test]
@@ -1268,8 +1283,9 @@ fn devin_config_dir_detection_wiring_and_uninstall() {
     fs::create_dir_all(&vault).unwrap();
     let bin = create_fake_binary(tmp.path(), "memolatch");
 
-    // ONLY ~/.config/devin exists (NOT ~/.devin)
-    let cfg_devin = home.join(".config/devin");
+    let env = OsEnv::for_test(home.clone());
+    // ONLY config_root/devin exists (~/.config/devin on Unix, %APPDATA%\devin on Windows; NOT ~/.devin)
+    let cfg_devin = env.config_root().join("devin");
     fs::create_dir_all(&cfg_devin).unwrap();
     fs::write(
         cfg_devin.join("settings.json"),
@@ -1285,14 +1301,13 @@ fn devin_config_dir_detection_wiring_and_uninstall() {
     )
     .unwrap();
 
-    let env = OsEnv::for_test(home.clone());
     let detected = detect_installed_harnesses(&env);
     let devin_det = detected.iter().find(|d| d.id == HarnessId::Devin).unwrap();
     assert_eq!(devin_det.config_dir, cfg_devin);
 
     connect_harnesses(&env, &vault, &bin, &[]).unwrap();
 
-    // Must wire ~/.config/devin/settings.json and MUST NOT create ~/.devin!
+    // Must wire config_root/devin/settings.json and MUST NOT create ~/.devin!
     assert!(!home.join(".devin").exists());
     let settings = read_json(&cfg_devin.join("settings.json"));
     assert_eq!(settings["workspace"], "spaces");
@@ -1303,7 +1318,7 @@ fn devin_config_dir_detection_wiring_and_uninstall() {
         "echo keep-devin-user"
     );
 
-    // Uninstall reverts ~/.config/devin/settings.json cleanly preserving user hooks
+    // Uninstall reverts config_root/devin/settings.json cleanly preserving user hooks
     let report = uninstall_managed(&env, &vault).unwrap();
     assert_eq!(report.warnings, Vec::<String>::new());
     let after = read_json(&cfg_devin.join("settings.json"));
@@ -1314,8 +1329,9 @@ fn devin_config_dir_detection_wiring_and_uninstall() {
 
 #[test]
 fn posix_single_quoting_prevents_dollar_and_backtick_expansion() {
+    // Test POSIX single-quoting deterministically on ALL OSes (Linux, macOS, Windows)
     let tricky = PathBuf::from("/tmp/dir$HOME_test (1)/o'brien/`id`/memolatch");
-    let cmd = format_hook_command(&tricky, "session-start", HarnessId::ClaudeCode);
+    let cmd = format_hook_command_for_os(&tricky, "session-start", HarnessId::ClaudeCode, false);
     assert_eq!(
         cmd,
         "'/tmp/dir$HOME_test (1)/o'\\''brien/`id`/memolatch' hook session-start --harness claude-code"
@@ -1324,6 +1340,20 @@ fn posix_single_quoting_prevents_dollar_and_backtick_expansion() {
     assert_eq!(
         extract_command_executable(&cmd).as_deref(),
         Some("/tmp/dir$HOME_test (1)/o'brien/`id`/memolatch")
+    );
+
+    // Test Windows double-quoting deterministically on ALL OSes too
+    let win_tricky = PathBuf::from(r"C:\Program Files (x86)\MemoLatch\memolatch.exe");
+    let win_cmd =
+        format_hook_command_for_os(&win_tricky, "session-start", HarnessId::ClaudeCode, true);
+    assert_eq!(
+        win_cmd,
+        r#""C:\Program Files (x86)\MemoLatch\memolatch.exe" hook session-start --harness claude-code"#
+    );
+    assert!(is_memolatch_hook_command(&win_cmd));
+    assert_eq!(
+        extract_command_executable(&win_cmd).as_deref(),
+        Some(r"C:\Program Files (x86)\MemoLatch\memolatch.exe")
     );
 
     // Empirically execute via `/bin/sh -c` on Unix to prove zero $HOME expansion!

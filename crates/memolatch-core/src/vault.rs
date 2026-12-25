@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::SCHEMA_VERSION;
-use crate::db::{IndexDb, VaultFileRecord};
+use crate::db::{IndexDb, VaultFileRecord, VaultMutation};
 use crate::error::{MemolatchError, Result};
 use crate::git;
 use crate::markdown::{self, ParsedSection, VaultFrontmatterMeta};
@@ -570,6 +570,7 @@ impl Vault {
             .clone()
             .filter(|h| !h.is_empty())
             .unwrap_or(default_heading);
+        let preamble = parsed.preamble.clone();
         let extra_lines: Vec<String> = parsed
             .frontmatter
             .extra_lines
@@ -581,6 +582,21 @@ impl Vault {
             .get_list("tags")
             .map(|items| items.iter().map(ToString::to_string).collect())
             .unwrap_or_default();
+
+        // Check if spoofed frontmatter disagreed with the authoritative directory context;
+        // if so, re-render canonically so on-disk frontmatter matches authoritative path metadata.
+        let fm_scope_mismatch = parsed
+            .frontmatter
+            .get_str("scope")
+            .is_some_and(|s| s != scope.as_str());
+        let fm_slug_mismatch = parsed
+            .frontmatter
+            .get_str("project_slug")
+            .is_some_and(|s| Some(s) != project_slug.as_deref());
+        let fm_pid_mismatch = parsed
+            .frontmatter
+            .get_str("project_id")
+            .is_some_and(|s| Some(s) != project_id.as_deref());
 
         // Snapshot existing active entries belonging to this file in a single batch query.
         let existing_for_file: BTreeMap<String, MemoryEntry> = db
@@ -594,7 +610,7 @@ impl Vault {
         let mut final_entries: Vec<MemoryEntry> = Vec::new();
         let mut edited_ids: Vec<String> = Vec::new();
         let mut promoted_ids: Vec<String> = Vec::new();
-        let mut needs_rerender = false;
+        let mut needs_rerender = fm_scope_mismatch || fm_slug_mismatch || fm_pid_mismatch;
 
         for section in parsed.sections {
             match section {
@@ -605,6 +621,13 @@ impl Vault {
                         project_slug.clone(),
                         Some(rel.to_string()),
                     );
+                    if let Some(ref raw_exp) = entry.expires_at
+                        && let Ok(norm_exp) = time::normalize_rfc3339_utc(raw_exp)
+                        && norm_exp != *raw_exp
+                    {
+                        entry.expires_at = Some(norm_exp);
+                        needs_rerender = true;
+                    }
                     seen_ids.insert(entry.id.clone());
 
                     let unchanged = existing_for_file
@@ -699,22 +722,22 @@ impl Vault {
 
         // Any active entry previously in this file that disappeared was deleted by the human.
         let mut deleted_ids: Vec<String> = Vec::new();
+        let mut status_updates = Vec::new();
         for old_id in existing_for_file.keys() {
             if !seen_ids.contains(old_id) {
-                db.mark_memory_status(
-                    old_id,
+                status_updates.push((
+                    old_id.clone(),
                     EntryStatus::Invalidated,
                     Freshness::Stale,
-                    Some(now),
+                    Some(now.to_string()),
                     None,
-                )?;
+                ));
                 deleted_ids.push(old_id.clone());
             }
         }
 
-        db.upsert_memories_batch(&final_entries)?;
-
-        if needs_rerender {
+        // Markdown-first: write canonical re-rendered file BEFORE committing SQLite.
+        let vault_file_rec = if needs_rerender {
             let meta = VaultFrontmatterMeta {
                 schema_version: SCHEMA_VERSION,
                 scope: Some(scope),
@@ -726,12 +749,17 @@ impl Vault {
                 tags: existing_doc_tags,
                 extra_lines,
             };
-            let rendered = markdown::render_vault_markdown(&meta, &heading, &final_entries);
+            let rendered = markdown::render_vault_markdown_with_preamble(
+                &meta,
+                &heading,
+                &preamble,
+                &final_entries,
+            );
             git::atomic_write_file(abs, rendered.as_bytes())?;
-            record_vault_file_stat(db, abs, rel, rendered.as_bytes(), now_ms)?;
+            build_vault_file_stat(abs, rel, rendered.as_bytes(), now_ms)?
         } else {
-            record_vault_file_stat(db, abs, rel, content.as_bytes(), now_ms)?;
-        }
+            build_vault_file_stat(abs, rel, content.as_bytes(), now_ms)?
+        };
 
         let reason = if !deleted_ids.is_empty() && edited_ids.is_empty() && promoted_ids.is_empty()
         {
@@ -747,14 +775,23 @@ impl Vault {
             "deleted_ids": deleted_ids,
             "reason": reason,
         });
-        append_audit_mirrored(
-            db,
-            audit_jsonl,
-            now,
-            "human_vault_edit",
-            "obsidian",
-            &payload,
-        )?;
+
+        let mutation = VaultMutation {
+            upsert_memories: final_entries.iter().collect(),
+            status_updates,
+            lineage_edges: Vec::new(),
+            confirmations: Vec::new(),
+            vault_files: vec![vault_file_rec],
+            audit_event: Some((
+                now.to_string(),
+                "human_vault_edit".to_string(),
+                "obsidian".to_string(),
+                payload.clone(),
+            )),
+        };
+        if let Some(audit_entry) = db.commit_vault_mutation(&mutation)? {
+            append_audit_jsonl_line(audit_jsonl, &audit_entry, &payload)?;
+        }
         Ok(())
     }
 
@@ -859,9 +896,6 @@ impl Vault {
             let (project_id, project_slug, config_changed) = match (req.scope, project.as_ref()) {
                 (Scope::Project, Some(proj)) => {
                     let (slug, newly_registered) = register_project_slug(&mut cfg, proj);
-                    if newly_registered {
-                        write_config_to_disk(&self.config_path(), &cfg)?;
-                    }
                     (Some(proj.project_id.clone()), Some(slug), newly_registered)
                 }
                 _ => (None, None, false),
@@ -934,81 +968,107 @@ impl Vault {
                 markdown::render_entry_block(&entry).as_bytes(),
             ));
 
-            // Validate supersedes target & lineage edges BEFORE mutating files.
+            // Phase 1 (Read-Only): Validate supersedes target & lineage edges BEFORE mutating disk or DB.
+            let mut candidate_edges: Vec<LineageEdge> = Vec::new();
             let old_entry_opt = if let Some(ref old_id) = supersedes {
-                let old = db.get_memory(old_id)?.ok_or_else(|| {
+                let mut old = db.get_memory(old_id)?.ok_or_else(|| {
                     MemolatchError::NotFound(format!(
                         "cannot supersede missing memory entry '{old_id}'"
                     ))
                 })?;
-                db.add_lineage_edge(&LineageEdge {
+                candidate_edges.push(LineageEdge {
                     from_id: entry.id.clone(),
                     to_id: old_id.clone(),
                     relation: LineageRelation::Supersedes,
                     created_at: now.clone(),
-                })?;
+                });
+                old.status = EntryStatus::Superseded;
+                old.superseded_by_id = Some(entry.id.clone());
+                old.expires_at = Some(now.clone());
+                old.updated_at.clone_from(&now);
+                old.content_blake3 = Some(git::blake3_bytes(
+                    markdown::render_entry_block(&old).as_bytes(),
+                ));
                 Some(old)
             } else {
                 None
             };
 
             for parent_id in &derived_from {
-                db.add_lineage_edge(&LineageEdge {
+                candidate_edges.push(LineageEdge {
                     from_id: entry.id.clone(),
                     to_id: parent_id.clone(),
                     relation: LineageRelation::DerivedFrom,
                     created_at: now.clone(),
-                })?;
+                });
             }
 
             for ref_id in &source_refs {
-                db.add_lineage_edge(&LineageEdge {
+                candidate_edges.push(LineageEdge {
                     from_id: ref_id.clone(),
                     to_id: entry.id.clone(),
                     relation: LineageRelation::Grounds,
                     created_at: now.clone(),
-                })?;
+                });
             }
 
-            // Update superseded entry in DB and its Markdown file if needed.
+            db.validate_lineage_edges(&candidate_edges)?;
+
+            // Plan Markdown updates in memory per touched file.
+            let mut planned_by_file: BTreeMap<String, Vec<MemoryEntry>> = BTreeMap::new();
             let mut files_to_render: BTreeSet<String> = BTreeSet::new();
             files_to_render.insert(rel_path.clone());
-
-            if let Some(mut old_entry) = old_entry_opt {
-                old_entry.status = EntryStatus::Superseded;
-                old_entry.superseded_by_id = Some(entry.id.clone());
-                old_entry.expires_at = Some(now.clone());
-                old_entry.updated_at.clone_from(&now);
-                old_entry.content_blake3 = Some(git::blake3_bytes(
-                    markdown::render_entry_block(&old_entry).as_bytes(),
-                ));
-                db.upsert_memory(&old_entry)?;
-                db.mark_memory_status(
-                    &old_entry.id,
-                    EntryStatus::Superseded,
-                    old_entry.freshness,
-                    Some(&now),
-                    Some(&now),
-                )?;
-                if let Some(ref old_rel) = old_entry.source_file {
-                    files_to_render.insert(old_rel.clone());
-                }
+            if let Some(ref old_entry) = old_entry_opt
+                && let Some(ref old_rel) = old_entry.source_file
+            {
+                files_to_render.insert(old_rel.clone());
             }
-
-            db.upsert_memory(&entry)?;
 
             for file_rel in &files_to_render {
-                self.rewrite_markdown_file_locked(&mut db, &cfg, file_rel, &now, now_ms)?;
+                let mut file_entries = db.list_memories_by_file(file_rel)?;
+                if let Some(ref old_entry) = old_entry_opt
+                    && old_entry.source_file.as_deref() == Some(file_rel.as_str())
+                {
+                    upsert_entry_in_vec(&mut file_entries, old_entry.clone());
+                }
+                if file_rel == &rel_path {
+                    upsert_entry_in_vec(&mut file_entries, entry.clone());
+                }
+                planned_by_file.insert(file_rel.clone(), file_entries);
             }
 
-            if let (Some(pid), Some(slug)) = (project_id.as_deref(), project_slug.as_deref()) {
-                self.rewrite_project_overview_locked(&db, pid, slug, &now)?;
+            // Phase 2 (Markdown FIRST — source of truth): atomically write Markdown before SQLite.
+            let mut written_files: Vec<VaultFileRecord> = Vec::with_capacity(planned_by_file.len());
+            for (file_rel, file_entries) in &planned_by_file {
+                let rec = write_planned_markdown_file(
+                    &self.root,
+                    &cfg,
+                    file_rel,
+                    file_entries,
+                    &now,
+                    now_ms,
+                )?;
+                written_files.push(rec);
             }
-            let index_path = self.root.join("INDEX.md");
-            if config_changed || !index_path.is_file() {
-                let rendered_index = render_index_markdown(&cfg, &now);
-                git::atomic_write_file(&index_path, rendered_index.as_bytes())?;
+
+            if config_changed {
+                write_config_to_disk(&self.config_path(), &cfg)?;
             }
+
+            // Phase 3 (Single Atomic SQLite `BEGIN IMMEDIATE` Commit).
+            let mut upsert_memories: Vec<&MemoryEntry> = Vec::with_capacity(2);
+            let mut status_updates = Vec::new();
+            if let Some(ref old_entry) = old_entry_opt {
+                upsert_memories.push(old_entry);
+                status_updates.push((
+                    old_entry.id.clone(),
+                    EntryStatus::Superseded,
+                    old_entry.freshness,
+                    Some(now.clone()),
+                    Some(now.clone()),
+                ));
+            }
+            upsert_memories.push(&entry);
 
             let event_type = if supersedes.is_some() {
                 "supersede"
@@ -1029,7 +1089,33 @@ impl Vault {
                 "derived_from": derived_from,
                 "source_file": entry.source_file,
             });
-            append_audit_mirrored(&mut db, &audit_jsonl, &now, event_type, &harness, &payload)?;
+
+            let mutation = VaultMutation {
+                upsert_memories,
+                status_updates,
+                lineage_edges: candidate_edges,
+                confirmations: Vec::new(),
+                vault_files: written_files,
+                audit_event: Some((
+                    now.clone(),
+                    event_type.to_string(),
+                    harness.clone(),
+                    payload.clone(),
+                )),
+            };
+            if let Some(audit_entry) = db.commit_vault_mutation(&mutation)? {
+                append_audit_jsonl_line(&audit_jsonl, &audit_entry, &payload)?;
+            }
+
+            // Phase 4 (Derived MOC summaries): update OVERVIEW.md / INDEX.md after commit.
+            if let (Some(pid), Some(slug)) = (project_id.as_deref(), project_slug.as_deref()) {
+                self.rewrite_project_overview_locked(&db, pid, slug, &now)?;
+            }
+            let index_path = self.root.join("INDEX.md");
+            if config_changed || !index_path.is_file() {
+                let rendered_index = render_index_markdown(&cfg, &now);
+                git::atomic_write_file(&index_path, rendered_index.as_bytes())?;
+            }
 
             Ok(entry)
         })
@@ -1141,10 +1227,13 @@ impl Vault {
         }
     }
 
-    /// Confirms an existing memory entry, incrementing `confirm_count` and
-    /// promoting Lane C advisories to `EntryKind::Lesson` /
-    /// `TrustTier::AgentConfirmed` once confirmed across `>= 2` sessions (or
-    /// explicitly by a human).
+    /// Confirms an existing memory entry, tracking distinct `(entry_id, session_id)`
+    /// confirmations in `entry_confirmations` so repeated confirmations from the
+    /// same session are idempotent and CANNOT bypass cross-session promotion.
+    ///
+    /// Promotes Lane C advisories to `EntryKind::Lesson` /
+    /// `TrustTier::AgentConfirmed` once confirmed across `>= confirm_sessions_required`
+    /// distinct sessions (or explicitly by a human).
     pub fn confirm(
         &self,
         entry_id: &str,
@@ -1153,6 +1242,11 @@ impl Vault {
     ) -> Result<MemoryEntry> {
         let now_ms = time::now_utc_ms();
         let now = time::format_rfc3339_utc(now_ms);
+        let norm_session = normalize_confirm_session_id(harness, session_id);
+        let human_confirmed = matches!(
+            harness.trim().to_ascii_lowercase().as_str(),
+            "user" | "human" | "obsidian"
+        );
 
         self.with_write_lock(|| {
             let cfg =
@@ -1162,28 +1256,37 @@ impl Vault {
                 MemolatchError::NotFound(format!("memory entry '{entry_id}' not found"))
             })?;
 
-            if let Some(sid) = session_id
-                && !sid.is_empty()
-                && !entry.confirmed_sessions.iter().any(|s| s == sid)
-            {
-                entry.confirmed_sessions.push(sid.to_string());
-                entry.confirmed_sessions.sort();
+            let (already_in_db, db_sessions) =
+                db.check_session_confirmation(entry_id, &norm_session)?;
+
+            let mut distinct_sessions: BTreeSet<String> = db_sessions.into_iter().collect();
+            for existing in &entry.confirmed_sessions {
+                let trimmed = existing.trim();
+                if !trimmed.is_empty() {
+                    distinct_sessions.insert(trimmed.to_string());
+                }
             }
 
-            let (prev_count, _) = db.get_memory_metrics(entry_id)?.unwrap_or((1, 0));
-            let next_count = prev_count.saturating_add(1);
-            let required = u64::try_from(cfg.confirm_sessions_required.max(1)).unwrap_or(2);
-            let human_confirmed = matches!(
-                harness.trim().to_ascii_lowercase().as_str(),
-                "user" | "human" | "obsidian"
-            );
+            let already_confirmed = already_in_db || distinct_sessions.contains(&norm_session);
+            let will_newly_promote = entry.lane == Lane::C
+                && entry.trust_tier != TrustTier::AgentConfirmed
+                && (human_confirmed
+                    || (!already_confirmed
+                        && distinct_sessions.len().saturating_add(1)
+                            >= cfg.confirm_sessions_required.max(1)));
+
+            // Idempotent no-op when the same session confirms again and no promotion occurs.
+            if already_confirmed && !will_newly_promote {
+                return Ok(entry);
+            }
+
+            distinct_sessions.insert(norm_session.clone());
+            let new_count = u64::try_from(distinct_sessions.len().max(1)).unwrap_or(1);
             let promote = entry.lane == Lane::C
                 && (human_confirmed
-                    || next_count >= required
-                    || entry.confirmed_sessions.len() >= cfg.confirm_sessions_required);
+                    || distinct_sessions.len() >= cfg.confirm_sessions_required.max(1));
 
-            let new_count = db.increment_confirm(entry_id, promote)?;
-
+            entry.confirmed_sessions = distinct_sessions.into_iter().collect();
             if promote {
                 entry.trust_tier = TrustTier::AgentConfirmed;
                 if entry.kind == EntryKind::Advisory {
@@ -1196,15 +1299,21 @@ impl Vault {
             entry.content_blake3 = Some(git::blake3_bytes(
                 markdown::render_entry_block(&entry).as_bytes(),
             ));
-            db.upsert_memory(&entry)?;
 
+            // Markdown FIRST: write updated Markdown before committing SQLite.
+            let mut written_files = Vec::new();
             if let Some(ref rel) = entry.source_file {
-                self.rewrite_markdown_file_locked(&mut db, &cfg, rel, &now, now_ms)?;
-            }
-            if let (Some(pid), Some(slug)) =
-                (entry.project_id.as_deref(), entry.project_slug.as_deref())
-            {
-                self.rewrite_project_overview_locked(&db, pid, slug, &now)?;
+                let mut file_entries = db.list_memories_by_file(rel)?;
+                upsert_entry_in_vec(&mut file_entries, entry.clone());
+                let rec = write_planned_markdown_file(
+                    &self.root,
+                    &cfg,
+                    rel,
+                    &file_entries,
+                    &now,
+                    now_ms,
+                )?;
+                written_files.push(rec);
             }
 
             let payload = serde_json::json!({
@@ -1212,15 +1321,30 @@ impl Vault {
                 "confirm_count": new_count,
                 "promoted": promote,
                 "session_id": session_id,
+                "normalized_session_id": norm_session,
             });
-            append_audit_mirrored(
-                &mut db,
-                &self.audit_jsonl_path(),
-                &now,
-                "confirm",
-                harness,
-                &payload,
-            )?;
+            let mutation = VaultMutation {
+                upsert_memories: vec![&entry],
+                status_updates: Vec::new(),
+                lineage_edges: Vec::new(),
+                confirmations: vec![(entry.id.clone(), norm_session, now.clone())],
+                vault_files: written_files,
+                audit_event: Some((
+                    now.clone(),
+                    "confirm".to_string(),
+                    harness.to_string(),
+                    payload.clone(),
+                )),
+            };
+            if let Some(audit_entry) = db.commit_vault_mutation(&mutation)? {
+                append_audit_jsonl_line(&self.audit_jsonl_path(), &audit_entry, &payload)?;
+            }
+
+            if let (Some(pid), Some(slug)) =
+                (entry.project_id.as_deref(), entry.project_slug.as_deref())
+            {
+                self.rewrite_project_overview_locked(&db, pid, slug, &now)?;
+            }
 
             Ok(entry)
         })
@@ -1234,7 +1358,7 @@ impl Vault {
 
     /// Finds active Lane A entries anchored to `file_path` and/or `commit_sha`,
     /// marks them and all transitive `grounds`/`derived_from` dependents `STALE`
-    /// via [`IndexDb::mark_stale_cascade`], updates their Markdown badges, and
+    /// (writing Markdown badges first, then committing SQLite atomically), and
     /// returns the affected entry IDs.
     pub fn invalidate(
         &self,
@@ -1301,6 +1425,47 @@ impl Vault {
                 return Ok(Vec::new());
             }
 
+            // Phase 1 (Read-Only): compute transitive `grounds`/`derived_from` dependents.
+            let mut affected_ids: BTreeSet<String> = BTreeSet::new();
+            for root in &root_ids {
+                affected_ids.insert(root.clone());
+                for desc in db.get_descendants_recursive(root)? {
+                    affected_ids.insert(desc);
+                }
+            }
+
+            let mut updated_entries: Vec<MemoryEntry> = Vec::new();
+            let mut marked: Vec<String> = Vec::new();
+            let mut touched_files: BTreeSet<String> = BTreeSet::new();
+            let mut touched_projects: BTreeMap<String, String> = BTreeMap::new();
+
+            for id in &affected_ids {
+                if let Some(mut entry) = db.get_memory(id)?
+                    && entry.status == EntryStatus::Active
+                    && entry.freshness == Freshness::Fresh
+                {
+                    entry.freshness = Freshness::Stale;
+                    entry.updated_at.clone_from(&now);
+                    entry.content_blake3 = Some(git::blake3_bytes(
+                        markdown::render_entry_block(&entry).as_bytes(),
+                    ));
+                    marked.push(entry.id.clone());
+                    if let Some(ref rel) = entry.source_file {
+                        touched_files.insert(rel.clone());
+                    }
+                    if let (Some(pid), Some(slug)) =
+                        (entry.project_id.clone(), entry.project_slug.clone())
+                    {
+                        touched_projects.insert(pid, slug);
+                    }
+                    updated_entries.push(entry);
+                }
+            }
+
+            if marked.is_empty() {
+                return Ok(Vec::new());
+            }
+
             let reason = match (&norm_file, &norm_sha) {
                 (Some(f), Some(c)) => format!("invalidated file '{f}' at commit '{c}'"),
                 (Some(f), None) => format!("invalidated file '{f}'"),
@@ -1308,43 +1473,52 @@ impl Vault {
                 (None, None) => "invalidated".to_string(),
             };
 
-            let marked = db.mark_stale_cascade(&root_ids, &reason, harness, &now)?;
-            if !marked.is_empty() {
-                if let Some(latest) = db.list_audit_entries(1)?.into_iter().next() {
-                    let cascade_payload = serde_json::json!({
-                        "target_id": root_ids.first().cloned().unwrap_or_default(),
-                        "root_ids": root_ids,
-                        "marked_stale": marked,
-                        "reason": reason,
-                    });
-                    append_audit_jsonl_line(&self.audit_jsonl_path(), &latest, &cascade_payload)?;
-                }
-
-                let mut touched_files: BTreeSet<String> = BTreeSet::new();
-                let mut touched_projects: BTreeMap<String, String> = BTreeMap::new();
-                for id in &marked {
-                    if let Some(mut entry) = db.get_memory(id)? {
-                        entry.content_blake3 = Some(git::blake3_bytes(
-                            markdown::render_entry_block(&entry).as_bytes(),
-                        ));
-                        db.upsert_memory(&entry)?;
-                        if let Some(ref rel) = entry.source_file {
-                            touched_files.insert(rel.clone());
-                        }
-                        if let (Some(pid), Some(slug)) =
-                            (entry.project_id.clone(), entry.project_slug.clone())
-                        {
-                            touched_projects.insert(pid, slug);
-                        }
+            // Phase 2 (Markdown FIRST): update freshness badges on disk before committing SQLite.
+            let mut written_files: Vec<VaultFileRecord> = Vec::with_capacity(touched_files.len());
+            for rel in &touched_files {
+                let mut file_entries = db.list_memories_by_file(rel)?;
+                for updated in &updated_entries {
+                    if updated.source_file.as_deref() == Some(rel.as_str()) {
+                        upsert_entry_in_vec(&mut file_entries, updated.clone());
                     }
                 }
+                let rec = write_planned_markdown_file(
+                    &self.root,
+                    &cfg,
+                    rel,
+                    &file_entries,
+                    &now,
+                    now_ms,
+                )?;
+                written_files.push(rec);
+            }
 
-                for rel in &touched_files {
-                    self.rewrite_markdown_file_locked(&mut db, &cfg, rel, &now, now_ms)?;
-                }
-                for (pid, slug) in &touched_projects {
-                    self.rewrite_project_overview_locked(&db, pid, slug, &now)?;
-                }
+            // Phase 3 (Single Atomic SQLite `BEGIN IMMEDIATE` Commit).
+            let cascade_payload = serde_json::json!({
+                "target_id": root_ids.first().cloned().unwrap_or_default(),
+                "root_ids": root_ids,
+                "marked_stale": marked,
+                "reason": reason,
+            });
+            let mutation = VaultMutation {
+                upsert_memories: updated_entries.iter().collect(),
+                status_updates: Vec::new(),
+                lineage_edges: Vec::new(),
+                confirmations: Vec::new(),
+                vault_files: written_files,
+                audit_event: Some((
+                    now.clone(),
+                    "stale_cascade".to_string(),
+                    harness.to_string(),
+                    cascade_payload.clone(),
+                )),
+            };
+            if let Some(audit_entry) = db.commit_vault_mutation(&mutation)? {
+                append_audit_jsonl_line(&self.audit_jsonl_path(), &audit_entry, &cascade_payload)?;
+            }
+
+            for (pid, slug) in &touched_projects {
+                self.rewrite_project_overview_locked(&db, pid, slug, &now)?;
             }
 
             Ok(marked)
@@ -1696,12 +1870,14 @@ impl Vault {
             db.clear_derived_tables()?;
 
             // 1. Restore SHA-256 audit_ledger from `.latch/audit.jsonl` if needed,
-            //    capturing any `derived_from` edges recorded in `save`/`supersede` events.
+            //    capturing historical `derived_from` edges and `confirm` session records.
             let mut audit_derived_edges: Vec<LineageEdge> = Vec::new();
+            let mut audit_confirmations: Vec<(String, String, String)> = Vec::new();
             replay_audit_jsonl_into_db(
                 &mut db,
                 &self.audit_jsonl_path(),
                 &mut audit_derived_edges,
+                &mut audit_confirmations,
             )?;
 
             // 2. Restore immutable evidence receipts from `inbox/`.
@@ -1872,6 +2048,14 @@ impl Vault {
 
             let count = db.upsert_memories_batch(&all_entries)?;
 
+            if !audit_confirmations.is_empty() {
+                let confirm_mutation = VaultMutation {
+                    confirmations: audit_confirmations,
+                    ..VaultMutation::default()
+                };
+                let _ = db.commit_vault_mutation(&confirm_mutation);
+            }
+
             edges_to_restore.extend(audit_derived_edges);
             for edge in &edges_to_restore {
                 let _ = db.add_lineage_edge(edge);
@@ -1944,78 +2128,6 @@ impl Vault {
             )?;
             Ok(())
         })
-    }
-
-    fn rewrite_markdown_file_locked(
-        &self,
-        db: &mut IndexDb,
-        cfg: &VaultConfig,
-        rel_path: &str,
-        now: &str,
-        now_ms: i64,
-    ) -> Result<()> {
-        let abs = git::ensure_within_root(&self.root, Path::new(rel_path))?;
-
-        let (existing_extra_lines, existing_heading, existing_tags) = if abs.is_file() {
-            let existing_raw = fs::read_to_string(&abs)?;
-            match markdown::parse_vault_markdown(&existing_raw) {
-                Ok(parsed) => {
-                    let extras = parsed
-                        .frontmatter
-                        .extra_lines
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect();
-                    let tags = parsed
-                        .frontmatter
-                        .get_list("tags")
-                        .map(|items| items.iter().map(ToString::to_string).collect())
-                        .unwrap_or_default();
-                    (extras, parsed.heading, tags)
-                }
-                Err(_) => (Vec::new(), None, Vec::new()),
-            }
-        } else {
-            (Vec::new(), None, Vec::new())
-        };
-
-        let empty_fm = markdown::ParsedFrontmatter {
-            has_frontmatter: false,
-            fields: BTreeMap::new(),
-            extra_lines: Vec::new(),
-            body: "",
-        };
-        let (scope, project_id, project_slug, file_kind, default_lane, default_heading) =
-            infer_file_context(rel_path, &empty_fm, cfg);
-
-        let entries = collect_all_entries_for_file(db, rel_path)?;
-        let mut doc_tags = existing_tags;
-        if doc_tags.is_empty() {
-            doc_tags.push("memolatch".to_string());
-            doc_tags.push(scope.as_str().to_string());
-            if let Some(ref slug) = project_slug {
-                doc_tags.push(slug.clone());
-            }
-        }
-
-        let meta = VaultFrontmatterMeta {
-            schema_version: SCHEMA_VERSION,
-            scope: Some(scope),
-            project_id,
-            project_slug,
-            file_kind: Some(file_kind),
-            lane: Some(default_lane),
-            updated_at: Some(now.to_string()),
-            tags: doc_tags,
-            extra_lines: existing_extra_lines,
-        };
-        let heading = existing_heading
-            .filter(|h| !h.is_empty())
-            .unwrap_or(default_heading);
-        let rendered = markdown::render_vault_markdown(&meta, &heading, &entries);
-        git::atomic_write_file(&abs, rendered.as_bytes())?;
-        record_vault_file_stat(db, &abs, rel_path, rendered.as_bytes(), now_ms)?;
-        Ok(())
     }
 
     fn rewrite_project_overview_locked(
@@ -2225,6 +2337,13 @@ fn is_entry_markdown_rel(rel: &str) -> bool {
     rel.starts_with("global/") || rel.starts_with("projects/")
 }
 
+/// Derives authoritative `(scope, project_id, project_slug, file_kind, lane, heading)`
+/// from a file's vault-relative directory path.
+///
+/// The directory location (`global/` vs `projects/<slug>/`) is strictly
+/// authoritative for `scope`, `project_slug`, and `project_id`: frontmatter
+/// edited inside `projects/<slug>/` can NEVER escalate an entry to `Scope::Global`
+/// or spoof another registered project's `project_id`.
 fn infer_file_context(
     rel: &str,
     fm: &markdown::ParsedFrontmatter<'_>,
@@ -2233,35 +2352,30 @@ fn infer_file_context(
     let parts: Vec<&str> = rel.split('/').collect();
     let is_project_path = parts.first().copied() == Some("projects") && parts.len() >= 3;
 
-    let scope = fm
-        .get_str("scope")
-        .and_then(|s| s.parse::<Scope>().ok())
-        .unwrap_or(if is_project_path {
-            Scope::Project
-        } else {
-            Scope::Global
-        });
+    let scope = if is_project_path {
+        Scope::Project
+    } else {
+        Scope::Global
+    };
 
-    let project_slug = if scope == Scope::Project {
-        fm.get_str("project_slug")
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| parts.get(1).map(|s| (*s).to_string()))
+    let project_slug = if is_project_path {
+        parts.get(1).map(|s| (*s).to_string())
     } else {
         None
     };
 
-    let project_id = if scope == Scope::Project {
-        fm.get_str("project_id")
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
+    let project_id = if let Some(ref slug) = project_slug {
+        // Authoritative lookup from `.latch/config.toml` by directory `<slug>`.
+        cfg.projects
+            .iter()
+            .find(|(_, registered_slug)| registered_slug.as_str() == slug.as_str())
+            .map(|(pid, _)| pid.clone())
             .or_else(|| {
-                project_slug.as_deref().and_then(|slug| {
-                    cfg.projects
-                        .iter()
-                        .find(|(_, v)| v.as_str() == slug)
-                        .map(|(k, _)| k.clone())
-                })
+                // Only fall back to frontmatter `project_id` if `<slug>` is unregistered
+                // AND the claimed `project_id` does not belong to any other registered project.
+                fm.get_str("project_id")
+                    .filter(|pid| !pid.is_empty() && !cfg.projects.contains_key(*pid))
+                    .map(ToString::to_string)
             })
     } else {
         None
@@ -2307,8 +2421,103 @@ fn infer_file_context(
     )
 }
 
-fn collect_all_entries_for_file(db: &IndexDb, rel_path: &str) -> Result<Vec<MemoryEntry>> {
-    db.list_memories_by_file(rel_path)
+/// Renders `entries` canonically for `rel_path` (preserving user-authored
+/// frontmatter `extra_lines`, `# Heading`, and `preamble` prose), atomically
+/// writes the file to disk, and returns its new [`VaultFileRecord`] without
+/// touching SQLite.
+fn write_planned_markdown_file(
+    vault_root: &Path,
+    cfg: &VaultConfig,
+    rel_path: &str,
+    entries: &[MemoryEntry],
+    now: &str,
+    now_ms: i64,
+) -> Result<VaultFileRecord> {
+    let abs = git::ensure_within_root(vault_root, Path::new(rel_path))?;
+
+    let (existing_extra_lines, existing_heading, existing_preamble, existing_tags) =
+        if abs.is_file() {
+            let existing_raw = fs::read_to_string(&abs)?;
+            match markdown::parse_vault_markdown(&existing_raw) {
+                Ok(parsed) => {
+                    let extras = parsed
+                        .frontmatter
+                        .extra_lines
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    let tags = parsed
+                        .frontmatter
+                        .get_list("tags")
+                        .map(|items| items.iter().map(ToString::to_string).collect())
+                        .unwrap_or_default();
+                    (extras, parsed.heading, parsed.preamble, tags)
+                }
+                Err(_) => (Vec::new(), None, String::new(), Vec::new()),
+            }
+        } else {
+            (Vec::new(), None, String::new(), Vec::new())
+        };
+
+    let empty_fm = markdown::ParsedFrontmatter {
+        has_frontmatter: false,
+        fields: BTreeMap::new(),
+        extra_lines: Vec::new(),
+        body: "",
+    };
+    let (scope, project_id, project_slug, file_kind, default_lane, default_heading) =
+        infer_file_context(rel_path, &empty_fm, cfg);
+
+    let mut doc_tags = existing_tags;
+    if doc_tags.is_empty() {
+        doc_tags.push("memolatch".to_string());
+        doc_tags.push(scope.as_str().to_string());
+        if let Some(ref slug) = project_slug {
+            doc_tags.push(slug.clone());
+        }
+    }
+
+    let meta = VaultFrontmatterMeta {
+        schema_version: SCHEMA_VERSION,
+        scope: Some(scope),
+        project_id,
+        project_slug,
+        file_kind: Some(file_kind),
+        lane: Some(default_lane),
+        updated_at: Some(now.to_string()),
+        tags: doc_tags,
+        extra_lines: existing_extra_lines,
+    };
+    let heading = existing_heading
+        .filter(|h| !h.is_empty())
+        .unwrap_or(default_heading);
+    let rendered =
+        markdown::render_vault_markdown_with_preamble(&meta, &heading, &existing_preamble, entries);
+    git::atomic_write_file(&abs, rendered.as_bytes())?;
+    build_vault_file_stat(&abs, rel_path, rendered.as_bytes(), now_ms)
+}
+
+fn upsert_entry_in_vec(entries: &mut Vec<MemoryEntry>, updated: MemoryEntry) {
+    if let Some(existing) = entries.iter_mut().find(|e| e.id == updated.id) {
+        *existing = updated;
+    } else {
+        entries.push(updated);
+    }
+}
+
+fn normalize_confirm_session_id(harness: &str, session_id: Option<&str>) -> String {
+    if let Some(sid) = session_id {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let norm_harness = harness.trim().to_ascii_lowercase();
+    if norm_harness.is_empty() {
+        "harness:cli".to_string()
+    } else {
+        format!("harness:{norm_harness}")
+    }
 }
 
 fn invalidate_entries_for_file(db: &mut IndexDb, rel_path: &str, now: &str) -> Result<Vec<String>> {
@@ -2330,6 +2539,22 @@ fn invalidate_entries_for_file(db: &mut IndexDb, rel_path: &str, now: &str) -> R
     Ok(active)
 }
 
+fn build_vault_file_stat(
+    abs: &Path,
+    rel: &str,
+    bytes: &[u8],
+    synced_ms: i64,
+) -> Result<VaultFileRecord> {
+    let meta = fs::metadata(abs)?;
+    Ok(VaultFileRecord {
+        rel_path: rel.to_string(),
+        blake3_hex: git::blake3_bytes(bytes),
+        mtime_ns: file_mtime_ns(&meta),
+        byte_len: meta.len(),
+        last_synced_ms: synced_ms,
+    })
+}
+
 fn record_vault_file_stat(
     db: &mut IndexDb,
     abs: &Path,
@@ -2337,14 +2562,7 @@ fn record_vault_file_stat(
     bytes: &[u8],
     synced_ms: i64,
 ) -> Result<()> {
-    let meta = fs::metadata(abs)?;
-    let rec = VaultFileRecord {
-        rel_path: rel.to_string(),
-        blake3_hex: git::blake3_bytes(bytes),
-        mtime_ns: file_mtime_ns(&meta),
-        byte_len: meta.len(),
-        last_synced_ms: synced_ms,
-    };
+    let rec = build_vault_file_stat(abs, rel, bytes, synced_ms)?;
     db.upsert_vault_file(&rec)
 }
 
@@ -2402,6 +2620,7 @@ fn replay_audit_jsonl_into_db(
     db: &mut IndexDb,
     audit_jsonl_path: &Path,
     derived_edges_out: &mut Vec<LineageEdge>,
+    confirmations_out: &mut Vec<(String, String, String)>,
 ) -> Result<()> {
     if !audit_jsonl_path.is_file() {
         return Ok(());
@@ -2424,18 +2643,33 @@ fn replay_audit_jsonl_into_db(
             .payload
             .get("target_id")
             .and_then(serde_json::Value::as_str)
-            && let Some(arr) = rec
+        {
+            if let Some(arr) = rec
                 .payload
                 .get("derived_from")
                 .and_then(serde_json::Value::as_array)
-        {
-            for parent in arr.iter().filter_map(serde_json::Value::as_str) {
-                derived_edges_out.push(LineageEdge {
-                    from_id: target_id.to_string(),
-                    to_id: parent.to_string(),
-                    relation: LineageRelation::DerivedFrom,
-                    created_at: rec.timestamp_utc.clone(),
-                });
+            {
+                for parent in arr.iter().filter_map(serde_json::Value::as_str) {
+                    derived_edges_out.push(LineageEdge {
+                        from_id: target_id.to_string(),
+                        to_id: parent.to_string(),
+                        relation: LineageRelation::DerivedFrom,
+                        created_at: rec.timestamp_utc.clone(),
+                    });
+                }
+            }
+            if rec.event_type == "confirm" {
+                let raw_sid = rec
+                    .payload
+                    .get("normalized_session_id")
+                    .or_else(|| rec.payload.get("session_id"))
+                    .and_then(serde_json::Value::as_str);
+                let norm_sid = normalize_confirm_session_id(&rec.harness, raw_sid);
+                confirmations_out.push((
+                    target_id.to_string(),
+                    norm_sid,
+                    rec.timestamp_utc.clone(),
+                ));
             }
         }
 

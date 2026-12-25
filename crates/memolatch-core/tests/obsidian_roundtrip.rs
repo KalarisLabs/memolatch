@@ -692,3 +692,327 @@ fn ttl_expiration_enforced_at_read_time_in_context_recall_and_status() {
     let status = reopened.status(Some(&main_repo)).expect("status after ttl");
     assert_eq!(status.expired_count, 1);
 }
+
+#[test]
+fn frontmatter_spoofing_cannot_escalate_scope_or_cross_project() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+
+    for (dir, name) in [(&repo_a, "repo-a"), (&repo_b, "repo-b")] {
+        fs::create_dir_all(dir.join(".git/refs/heads")).expect("refs");
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        fs::write(
+            dir.join(".git/refs/heads/main"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .expect("main ref");
+        fs::write(
+            dir.join(".git/config"),
+            format!("[remote \"origin\"]\n\turl = https://github.com/KalarisLabs/{name}.git\n"),
+        )
+        .expect("config");
+    }
+
+    let vault = Vault::init(tmp.path().join("spoof_vault"), None).expect("init");
+    let a_entry = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "Repo A legitimate decision".to_string(),
+            body: "Original Repo A decision.".to_string(),
+            repo_dir: Some(repo_a.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save repo a");
+    let b_entry = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "Repo B legitimate decision".to_string(),
+            body: "Original Repo B decision.".to_string(),
+            repo_dir: Some(repo_b.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save repo b");
+
+    let alpha_project_id = a_entry.project_id.clone().expect("repo_a project_id");
+    let beta_project_id = b_entry.project_id.clone().expect("repo_b project_id");
+    assert_ne!(alpha_project_id, beta_project_id);
+
+    // Attack 1: Inside `projects/repo-a/decisions.md`, spoof `scope: global`!
+    let a_file = vault
+        .root()
+        .join(a_entry.source_file.as_deref().expect("a source_file"));
+    let spoof_global = "---\nmemolatch_schema: 1\nscope: global\nfile_kind: decisions\nlane: B\n---\n\n\
+        # Spoofed Global\n\n### Spoofed global escalation attempt\n\nMust stay inside repo-a only.\n";
+    fs::write(&a_file, spoof_global.as_bytes()).expect("write spoof global");
+
+    vault.sync_dirty_markdown().expect("sync spoof global");
+    let global_ctx = vault.context(None, Some(1_500)).expect("global ctx");
+    assert!(
+        !global_ctx
+            .rendered_markdown
+            .contains("Spoofed global escalation"),
+        "project file claiming `scope: global` MUST NOT inject into global scope"
+    );
+
+    let a_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "Spoofed global escalation".to_string(),
+                ..RecallQuery::default()
+            },
+            Some(&repo_a),
+        )
+        .expect("recall in repo a");
+    assert_eq!(a_hits.len(), 1);
+    assert_eq!(a_hits[0].entry.scope, Scope::Project);
+    assert_eq!(
+        a_hits[0].entry.project_id.as_deref(),
+        Some(alpha_project_id.as_str())
+    );
+    assert_eq!(a_hits[0].entry.project_slug.as_deref(), Some("repo-a"));
+
+    // Attack 2: Inside `projects/repo-a/decisions.md`, spoof `project_id: <beta_project_id>` and `project_slug: repo-b`!
+    let spoof_b = format!(
+        "---\nmemolatch_schema: 1\nscope: project\nproject_id: {beta_project_id}\nproject_slug: repo-b\nfile_kind: decisions\nlane: B\n---\n\n\
+        # Spoofed Cross-Project\n\n### Cross project poisoning attempt\n\nMust NEVER appear in repo-b.\n"
+    );
+    fs::write(&a_file, spoof_b.as_bytes()).expect("write spoof b");
+
+    // Verify both sync_dirty_markdown() AND rebuild() resist cross-project spoofing!
+    vault.rebuild().expect("rebuild after spoof b");
+    let b_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "Cross project poisoning".to_string(),
+                ..RecallQuery::default()
+            },
+            Some(&repo_b),
+        )
+        .expect("recall in repo b");
+    assert_eq!(
+        b_hits,
+        Vec::new(),
+        "repo-a file spoofing repo-b's project_id MUST NOT leak into repo-b"
+    );
+
+    let a_hits_b = vault
+        .recall(
+            &RecallQuery {
+                query: "Cross project poisoning".to_string(),
+                ..RecallQuery::default()
+            },
+            Some(&repo_a),
+        )
+        .expect("recall in repo a");
+    assert_eq!(a_hits_b.len(), 1);
+    assert_eq!(
+        a_hits_b[0].entry.project_id.as_deref(),
+        Some(alpha_project_id.as_str())
+    );
+}
+
+#[test]
+fn confirm_same_session_is_idempotent_and_different_session_promotes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let vault = Vault::init(tmp.path().join("confirm_vault"), None).expect("init");
+
+    let adv = vault
+        .save(SaveRequest {
+            scope: Scope::Global,
+            lane: Lane::C,
+            kind: EntryKind::Advisory,
+            title: "Retry idempotently".to_string(),
+            body: "Advisory saved in sess-1.".to_string(),
+            harness: "claude-code".to_string(),
+            session_id: Some("sess-1".to_string()),
+            ..SaveRequest::default()
+        })
+        .expect("save adv");
+    assert_eq!(adv.kind, EntryKind::Advisory);
+    assert_eq!(adv.trust_tier, TrustTier::AgentAdvisory);
+
+    // Calling confirm TWICE from the SAME session `sess-1` MUST NOT increment confirm_count or promote!
+    let c1 = vault
+        .confirm(&adv.id, "claude-code", Some("sess-1"))
+        .expect("same-session confirm 1");
+    assert_eq!(c1.kind, EntryKind::Advisory);
+    assert_eq!(c1.trust_tier, TrustTier::AgentAdvisory);
+    assert_eq!(c1.confirmed_sessions, vec!["sess-1".to_string()]);
+
+    let c2 = vault
+        .confirm(&adv.id, "claude-code", Some("sess-1"))
+        .expect("same-session confirm 2");
+    assert_eq!(c2.kind, EntryKind::Advisory);
+    assert_eq!(c2.trust_tier, TrustTier::AgentAdvisory);
+
+    let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro");
+    assert_eq!(
+        ro.get_memory_metrics(&adv.id).expect("metrics"),
+        Some((1, 0))
+    );
+    drop(ro);
+
+    // Confirming from a DISTINCT session `sess-2` MUST increment to 2 and promote to Lesson / AgentConfirmed!
+    let promoted = vault
+        .confirm(&adv.id, "codex", Some("sess-2"))
+        .expect("second-session confirm");
+    assert_eq!(promoted.kind, EntryKind::Lesson);
+    assert_eq!(promoted.trust_tier, TrustTier::AgentConfirmed);
+    assert_eq!(
+        promoted.confirmed_sessions,
+        vec!["sess-1".to_string(), "sess-2".to_string()]
+    );
+
+    let ro2 = IndexDb::open_read_only(&vault.db_path()).expect("open ro2");
+    assert_eq!(
+        ro2.get_memory_metrics(&adv.id)
+            .expect("metrics after promo"),
+        Some((2, 0))
+    );
+    drop(ro2);
+
+    // Confirmation state survives delete SQLite + rebuild cleanly.
+    fs::remove_file(vault.db_path()).expect("delete sqlite");
+    vault.rebuild().expect("rebuild");
+    let ro3 = IndexDb::open_read_only(&vault.db_path()).expect("open ro3");
+    let (already, sessions) = ro3
+        .check_session_confirmation(&adv.id, "sess-1")
+        .expect("check sessions");
+    assert!(already);
+    assert_eq!(sessions, vec!["sess-1".to_string(), "sess-2".to_string()]);
+}
+
+#[test]
+fn markdown_write_failure_leaves_zero_ghost_db_rows_and_preamble_survives_rewrites() {
+    let tmp = TempDir::new().expect("tempdir");
+    let vault = Vault::init(tmp.path().join("atomic_preamble_vault"), None).expect("init");
+
+    // 1. Add user preamble prose (with a `## Context` subheading) above entries in `global/lessons.md`.
+    let lessons_path = vault.root().join("global/lessons.md");
+    let with_preamble = "---\nmemolatch_schema: 1\nscope: global\nfile_kind: lessons\nlane: C\n---\n\n\
+        # Global Lessons\n\n\
+        Maintainer notes above all structured entries.\n\n\
+        ## Context\n\n\
+        - Keep this preamble intact across save and confirm.\n";
+    fs::write(&lessons_path, with_preamble.as_bytes()).expect("write preamble");
+    vault.sync_dirty_markdown().expect("sync preamble");
+
+    // Save a Lane C advisory -> rewrites `global/lessons.md`; preamble MUST survive!
+    let adv = vault
+        .save(SaveRequest {
+            scope: Scope::Global,
+            lane: Lane::C,
+            kind: EntryKind::Advisory,
+            title: "Keep preamble intact".to_string(),
+            body: "Saved after user wrote preamble.".to_string(),
+            session_id: Some("sess-a".to_string()),
+            ..SaveRequest::default()
+        })
+        .expect("save advisory");
+
+    let after_save = fs::read_to_string(&lessons_path).expect("read after save");
+    assert!(after_save.contains("Maintainer notes above all structured entries."));
+    assert!(after_save.contains("## Context"));
+    assert!(after_save.contains("- Keep this preamble intact across save and confirm."));
+
+    // Confirm from a second session -> rewrites `global/lessons.md`; preamble MUST still survive!
+    vault
+        .confirm(&adv.id, "codex", Some("sess-b"))
+        .expect("confirm advisory");
+    let after_confirm = fs::read_to_string(&lessons_path).expect("read after confirm");
+    assert!(after_confirm.contains("Maintainer notes above all structured entries."));
+    assert!(after_confirm.contains("## Context"));
+    assert!(after_confirm.contains("- Keep this preamble intact across save and confirm."));
+
+    // 2. Simulate Markdown write failure on `global/decisions.md` by replacing the file with a directory
+    //    (cross-OS atomic rename error, even under root).
+    let decisions_path = vault.root().join("global/decisions.md");
+    fs::remove_file(&decisions_path).expect("remove decisions.md");
+    fs::create_dir(&decisions_path).expect("create blocking directory at decisions.md");
+
+    let (audit_before, _, _) = vault.verify_wal_and_audit().expect("audit before failure");
+    let failed_save = vault.save(SaveRequest {
+        scope: Scope::Global,
+        lane: Lane::B,
+        kind: EntryKind::Decision,
+        title: "Ghost row candidate".to_string(),
+        body: "Must NEVER appear in SQLite if Markdown write fails.".to_string(),
+        derived_from: vec![adv.id.clone()],
+        ..SaveRequest::default()
+    });
+    assert!(
+        failed_save.is_err(),
+        "save targeting unwritable directory path MUST fail"
+    );
+
+    // SQLite MUST contain ZERO ghost rows, ZERO ghost lineage edges, and ZERO new audit entries!
+    let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro");
+    let ghost_hits = ro
+        .search_fts(&RecallQuery {
+            query: "Ghost row candidate".to_string(),
+            include_history: true,
+            ..RecallQuery::default()
+        })
+        .expect("search ghost");
+    assert_eq!(ghost_hits, Vec::new());
+    assert_eq!(ro.list_lineage_edges(&adv.id).expect("edges"), Vec::new());
+    let (audit_after, chain_valid) = ro.verify_audit_chain().expect("audit after failure");
+    assert_eq!(audit_after, audit_before);
+    assert!(chain_valid);
+}
+
+#[test]
+fn human_edited_offset_expires_normalizes_to_canonical_utc_on_sync_and_rebuild() {
+    let tmp = TempDir::new().expect("tempdir");
+    let vault = Vault::init(tmp.path().join("offset_exp_vault"), None).expect("init");
+
+    // Write a structured entry with a past non-UTC offset + fractional-second `expires` attribute.
+    let facts_path = vault.root().join("global/facts.md");
+    let md = "---\nmemolatch_schema: 1\nscope: global\nfile_kind: facts\nlane: A\n---\n\n\
+        # Global Facts\n\n\
+        <!-- ml:entry id=\"mem_01JOFFSETPAST0000000000000\" lane=\"A\" kind=\"fact\" status=\"active\" freshness=\"fresh\" trust=\"tool_grounded\" created=\"2020-01-01T00:00:00Z\" harness=\"cli\" refs=\"\" anchors=\"\" expires=\"2020-01-01T05:30:00.123456+05:30\" -->\n\
+        ### Offset expired fact\n\n\
+        Should be expired after canonical UTC normalization.\n\
+        <!-- /ml:entry -->\n";
+    fs::write(&facts_path, md.as_bytes()).expect("write facts.md");
+
+    vault.rebuild().expect("rebuild offset expires");
+
+    let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro");
+    let stored = ro
+        .get_memory("mem_01JOFFSETPAST0000000000000")
+        .expect("get")
+        .expect("exists");
+    assert_eq!(stored.expires_at.as_deref(), Some("2020-01-01T00:00:00Z"));
+
+    // Excluded from default recall and context, flagged Expired in history recall!
+    let default_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "Offset expired fact".to_string(),
+                include_history: false,
+                ..RecallQuery::default()
+            },
+            None,
+        )
+        .expect("default recall");
+    assert_eq!(default_hits, Vec::new());
+
+    let hist_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "Offset expired fact".to_string(),
+                include_history: true,
+                ..RecallQuery::default()
+            },
+            None,
+        )
+        .expect("hist recall");
+    assert_eq!(hist_hits.len(), 1);
+    assert_eq!(hist_hits[0].effective_freshness, Freshness::Expired);
+}

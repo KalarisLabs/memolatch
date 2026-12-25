@@ -549,7 +549,11 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
         }
 
         if raw_line.starts_with("## ") {
-            flush_freehand(&mut active_freehand, &mut sections);
+            if sections.is_empty() && active_freehand.is_none() {
+                preamble_lines.push(raw_line);
+            } else {
+                flush_freehand(&mut active_freehand, &mut sections);
+            }
             continue;
         }
 
@@ -719,7 +723,19 @@ pub fn render_vault_markdown(
     heading: &str,
     entries: &[MemoryEntry],
 ) -> String {
-    let mut out = String::with_capacity(512 + entries.len() * 256);
+    render_vault_markdown_with_preamble(meta, heading, "", entries)
+}
+
+/// Serializes a complete MemoLatch vault Markdown document while preserving
+/// user-authored `preamble` prose appearing between the document `# Heading`
+/// and the first structured `<!-- ml:entry -->` block.
+pub fn render_vault_markdown_with_preamble(
+    meta: &VaultFrontmatterMeta,
+    heading: &str,
+    preamble: &str,
+    entries: &[MemoryEntry],
+) -> String {
+    let mut out = String::with_capacity(512 + preamble.len() + entries.len() * 256);
 
     out.push_str("---\n");
     let schema_ver = if meta.schema_version == 0 {
@@ -782,6 +798,14 @@ pub fn render_vault_markdown(
     let clean_heading = normalize_single_line(heading);
     if !clean_heading.is_empty() {
         let _ = writeln!(out, "\n# {clean_heading}");
+    }
+
+    let clean_preamble = normalize_lf(preamble);
+    let trimmed_preamble = clean_preamble.trim_matches('\n');
+    if !trimmed_preamble.is_empty() {
+        out.push('\n');
+        out.push_str(trimmed_preamble);
+        out.push('\n');
     }
 
     let mut ordered: Vec<&MemoryEntry> = entries.iter().collect();
@@ -1465,7 +1489,8 @@ fn parse_entry_marker(trimmed_line: &str) -> Result<EntryMarkerAttrs> {
     let supersedes_id = optional_non_empty(&attrs, "supersedes");
     let superseded_by_id = optional_non_empty(&attrs, "superseded_by");
     let verified_at = optional_non_empty(&attrs, "verified");
-    let expires_at = optional_non_empty(&attrs, "expires");
+    let expires_at = optional_non_empty(&attrs, "expires")
+        .map(|raw| crate::time::normalize_rfc3339_utc(&raw).unwrap_or(raw));
 
     let ttl_seconds = match optional_non_empty(&attrs, "ttl") {
         Some(raw) => Some(raw.parse::<u64>().map_err(|err| {

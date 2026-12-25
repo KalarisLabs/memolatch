@@ -1094,3 +1094,76 @@ fn sample_entry(
         content_blake3: None,
     }
 }
+
+#[test]
+fn normalize_rfc3339_utc_handles_offsets_day_rollover_and_fractional_seconds() {
+    use memolatch_core::time::normalize_rfc3339_utc;
+
+    assert_eq!(
+        normalize_rfc3339_utc("2026-12-24T19:28:27+05:30").expect("+05:30"),
+        "2026-12-24T13:58:27Z"
+    );
+    assert_eq!(
+        normalize_rfc3339_utc("2026-12-24T05:58:27.123456-08:00").expect("-08:00 frac"),
+        "2026-12-24T13:58:27Z"
+    );
+    assert_eq!(
+        normalize_rfc3339_utc("2026-12-24T01:30:00+05:30").expect("prev day rollover"),
+        "2026-12-23T20:00:00Z"
+    );
+    assert_eq!(
+        normalize_rfc3339_utc("2026-12-24T22:30:00.999-08:00").expect("next day rollover"),
+        "2026-12-25T06:30:00Z"
+    );
+    assert_eq!(
+        normalize_rfc3339_utc("2026-12-24T13:58:27.987654321Z").expect("utc frac"),
+        "2026-12-24T13:58:27Z"
+    );
+    assert!(normalize_rfc3339_utc("not-a-timestamp").is_err());
+
+    // Parsing an ml:entry block with an offset expires attribute normalizes it to canonical UTC.
+    let doc = "---\nmemolatch_schema: 1\nscope: global\n---\n\n# Global Decisions\n\n\
+        <!-- ml:entry id=\"mem_01JOFFSET\" lane=\"A\" kind=\"fact\" status=\"active\" freshness=\"fresh\" trust=\"tool_grounded\" created=\"2026-12-24T10:00:00Z\" harness=\"cli\" refs=\"\" anchors=\"\" expires=\"2026-12-24T19:28:27.456+05:30\" -->\n\
+        ### Offset expiry\n\nBody.\n<!-- /ml:entry -->\n";
+    let parsed = parse_vault_markdown(doc).expect("parse offset expires");
+    assert_eq!(parsed.sections.len(), 1);
+    match &parsed.sections[0] {
+        ParsedSection::Entry(block) => {
+            assert_eq!(block.expires_at.as_deref(), Some("2026-12-24T13:58:27Z"));
+        }
+        other @ ParsedSection::HumanFreehand { .. } => {
+            panic!("expected structured entry, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn render_vault_markdown_with_preamble_roundtrips_user_intro_and_subheadings() {
+    use memolatch_core::markdown::render_vault_markdown_with_preamble;
+
+    let meta = VaultFrontmatterMeta {
+        schema_version: 1,
+        scope: Some(Scope::Global),
+        file_kind: Some("decisions".to_owned()),
+        lane: Some(Lane::B),
+        ..VaultFrontmatterMeta::default()
+    };
+    let preamble =
+        "Team architecture notes live here.\n\n## Context\n\n- Read [[INDEX]] before editing.";
+    let entry = sample_entry(
+        "mem_01JPREAMBLE",
+        Lane::B,
+        EntryKind::Decision,
+        EntryStatus::Active,
+        "2026-12-24T10:00:00Z",
+        "Preserve user preamble",
+        "User intro notes above structured entries must never be dropped.",
+    );
+
+    let rendered =
+        render_vault_markdown_with_preamble(&meta, "Global Decisions", preamble, &[entry]);
+    let reparsed = parse_vault_markdown(&rendered).expect("reparse with preamble");
+    assert_eq!(reparsed.heading.as_deref(), Some("Global Decisions"));
+    assert_eq!(reparsed.preamble, preamble);
+    assert_eq!(reparsed.sections.len(), 1);
+}

@@ -103,25 +103,43 @@ try {
     Copy-Item -Path $BinFile.FullName -Destination $TmpDest -Force
     Move-Item -Path $TmpDest -Destination $DestPath -Force
 
-    # Add $InstallDir to user PATH idempotently
-    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $Entries = @()
-    if ($UserPath) {
-        $Entries = @($UserPath -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
-    }
+    # Add $InstallDir to user PATH idempotently while preserving REG_EXPAND_SZ (%VAR% entries)
     $NormalizedInstall = $InstallDir.TrimEnd('\')
-    $AlreadyInUserPath = $false
-    foreach ($entry in $Entries) {
-        if ($entry.TrimEnd('\').Equals($NormalizedInstall, [StringComparison]::OrdinalIgnoreCase)) {
-            $AlreadyInUserPath = $true
-            break
+    $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    try {
+        if (-not $EnvKey) {
+            throw 'Unable to open HKCU:\Environment registry key.'
         }
-    }
-    if (-not $AlreadyInUserPath) {
-        $UpdatedEntries = @($Entries) + @($InstallDir)
-        $NewUserPath = $UpdatedEntries -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
-        Write-Host "Added $InstallDir to your User PATH."
+        $RawUserPath = $EnvKey.GetValue(
+            'Path',
+            '',
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        $Entries = @()
+        if ($RawUserPath) {
+            $Entries = @($RawUserPath -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
+        }
+        $AlreadyInUserPath = $false
+        foreach ($entry in $Entries) {
+            $expandedEntry = [Environment]::ExpandEnvironmentVariables($entry).TrimEnd('\')
+            if (
+                $entry.TrimEnd('\').Equals($NormalizedInstall, [StringComparison]::OrdinalIgnoreCase) -or
+                $expandedEntry.Equals($NormalizedInstall, [StringComparison]::OrdinalIgnoreCase)
+            ) {
+                $AlreadyInUserPath = $true
+                break
+            }
+        }
+        if (-not $AlreadyInUserPath) {
+            $UpdatedEntries = @($Entries) + @($InstallDir)
+            $NewUserPath = $UpdatedEntries -join ';'
+            $EnvKey.SetValue('Path', $NewUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            Write-Host "Added $InstallDir to your User PATH (restart open shells to pick up PATH changes)."
+        }
+    } finally {
+        if ($EnvKey) {
+            $EnvKey.Close()
+        }
     }
 
     $SessionEntries = @()
