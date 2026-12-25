@@ -52,7 +52,7 @@ Open `~/.memolatch` directly in Obsidian on day one:
 │       ├── OVERVIEW.md           # Stable L1 session-start brief (preserves prompt caching)
 │       ├── decisions.md          # Lane B: project decisions with explicit SUPERSEDES log
 │       ├── facts.md              # Lane A: tool/git-verified facts with FRESH / STALE status
-│       └── advisory.md           # Lane C: unverified 1-session notes from recent agent runs
+│       └── lessons.md            # Lane C: unverified advisories and confirmed project lessons
 ├── inbox/                        # Immutable raw L0 receipts and transcripts (read via ref_id)
 └── .latch/
     ├── index.sqlite              # Derived SQLite WAL + FTS5 + bi-temporal DAG + audit log
@@ -73,7 +73,7 @@ MemoLatch is designed to compile into one tiny, dependency-free binary that runs
 | **Local Index & Lineage** | **SQL / SQLite 3** (bundled via `rusqlite`, WAL mode, `busy_timeout = 15000`, FTS5) | Zero-daemon concurrent access across parallel agents, deterministic BM25 keyword search, bi-temporal `SUPERSEDES` and dependency DAG, and SHA-256 hash-chained audit ledger. |
 | **Canonical Vault Format** | **Markdown + YAML Frontmatter + `[[wikilinks]]`** | Human-owned, Git-diffable, Obsidian-compatible source of truth that survives model upgrades and agent switches forever. |
 | **Config & Hook Envelopes** | **TOML & JSON** | Local settings in `.latch/config.toml`; strict stdin/stdout JSON envelopes for harness lifecycle hooks and `--json` agent output. |
-| **OS Installers** | **POSIX Shell (`install.sh`) & PowerShell (`install.ps1`)** | Thin one-line installers that fetch the signed native release binary for macOS, Linux, or Windows and invoke `memolatch init`. |
+| **OS Installers** | **POSIX Shell (`install.sh`) & PowerShell (`install.ps1`)** | Thin one-line installers that fetch the SHA-256 verified native release binary for macOS, Linux, or Windows so you can run `memolatch init`. |
 
 ### Technical Endpoints (100% Local: CLI, Hooks & Filesystem)
 
@@ -88,6 +88,8 @@ memolatch recall "<query>" [--scope all|global|project] [--json]
                                            # Read-only FTS5 + bi-temporal + freshness-filtered recall
 memolatch save --lane <fact|decision|advisory> --text "..." [--ref <id>] [--json]
                                            # Sanitize, evidence-gate, write Markdown + update index
+memolatch confirm <entry_id> [--session <id>]
+                                           # Confirm a Lane-C advisory (promotes to Lesson at >= 2 sessions)
 memolatch read-ref <ref_id>                # On-demand drill-down into immutable raw evidence in inbox/
 memolatch supersede <old_id> --text "..."  # Append new revision and mark prior decision superseded
 memolatch invalidate --commit <sha> | --file <path>
@@ -96,16 +98,18 @@ memolatch status [--json]                  # Inspect FRESH / STALE / ADVISORY co
 memolatch rebuild                          # Reconstruct .latch/index.sqlite from Markdown + ledger
 memolatch doctor                           # Verify OS paths, every wired agent, and read/write integrity
 memolatch open                             # Open the vault in Obsidian or default editor
+memolatch info [--json]                    # Print binary/schema version, invariants, and skill metadata
 memolatch uninstall                        # Cleanly remove hooks and skill files (never deletes vault)
 ```
 
-#### 2. Native Lifecycle Hook Endpoints (Stdin JSON -> Stdout JSON, `< 15 ms`)
+#### 2. Native Lifecycle Hook Endpoints (Stdin JSON -> Stdout JSON)
 ```text
-memolatch hook session-start --harness <id> # Emits stable L0/L1 context + <3ms auto-adopt check
-memolatch hook pre-prompt    --harness <id> # Optional targeted recall for prompt-level context
-memolatch hook post-tool     --harness <id> # Deterministic Lane-A capture (git/test/build receipts)
-memolatch hook stop          --harness <id> # Records raw turn receipt to inbox/ + checks git staleness
-memolatch hook pre-compact   --harness <id> # Re-arms session context across compaction (Cursor/Claude)
+memolatch hook session-start  --harness <id> # Emits stable L0/L1 context + <3ms auto-adopt check
+memolatch hook pre-prompt     --harness <id> # Delivers L0/L1 brief on Antigravity; cache-safe no-op elsewhere
+memolatch hook pre-invocation --harness <id> # Antigravity context injection point (once per session)
+memolatch hook post-tool      --harness <id> # Deterministic Lane-A receipt capture + Grok deferred context
+memolatch hook stop           --harness <id> # Captures sanitized turn receipt to inbox/ + observes git HEAD
+memolatch hook pre-compact    --harness <id> # Re-arms session context across compaction (Claude/Cursor/Grok)
 ```
 
 #### 3. Filesystem & Universal Discovery Endpoints
@@ -138,8 +142,8 @@ Set up MemoLatch (https://github.com/KalarisLabs/memolatch) locally on my comput
 
 ### Option B: Run One Line in Your Terminal
 ```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.sh | sh && memolatch init
+# macOS / Linux (invokes ~/.local/bin/memolatch directly in case it is not yet on PATH)
+curl -fsSL https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.sh | sh && "$HOME/.local/bin/memolatch" init
 
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.ps1 | iex; memolatch init
@@ -158,12 +162,12 @@ irm https://raw.githubusercontent.com/KalarisLabs/memolatch/main/install.ps1 | i
 
 | Tier | Integration Mechanism | Agents Covered | macOS | Linux | Windows (Native) |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| **Tier 1: Full Native Hooks + Skill** | Native lifecycle hooks (`< 5 ms` Rust CLI) + universal skill + zero MCP | Claude Code, Codex CLI, Antigravity (`agy`), Grok Build / Cursor CLI, OpenCode, GitHub Copilot CLI, Devin CLI, Qwen Code, Factory Droid, Kalki | Yes | Yes | Yes (native `.exe`, no WSL/bash needed) |
-| **Tier 2: Universal Open Standard** | `~/.agents/skills/memolatch/SKILL.md` + global rules block + `memolatch` on `PATH` | Windsurf / Devin Desktop, Cline, Roo Code, Pi (`oh-my-pi`), Goose, Amp, JetBrains Junie, and **future Agent Skills compliant harnesses** | Yes | Yes | Yes (real file copies, no admin symlinks) |
+| **Tier 1: Full Native Hooks + Skill** | Native lifecycle hooks (`< 5 ms` Rust CLI) + universal skill + zero MCP | Claude Code, Codex CLI, Antigravity (`agy`), Grok Build / Cursor CLI, GitHub Copilot CLI, Devin CLI, Qwen Code, Factory Droid | Yes | Yes | Yes (native `.exe`, no WSL/bash needed) |
+| **Tier 2: Universal Open Standard & Policy** | `~/.agents/skills/memolatch/SKILL.md` + global rules block (or Kalki deny-first `policy.toml`) + `memolatch` on `PATH` | OpenCode, Kalki, Windsurf / Devin Desktop, Cline, Roo Code, DeepSeek Harness (`dsh`), Pi (`oh-my-pi` via `RULES.md`), Goose, Amp, JetBrains Junie, and **future Agent Skills compliant harnesses** | Yes | Yes | Yes (real file copies, no admin symlinks) |
 | **Tier 3: Direct Obsidian / Editor** | Standard Markdown + YAML frontmatter + `[[wikilinks]]` | Obsidian, VS Code, Neovim, or any file/shell-capable agent | Yes | Yes | Yes |
 
 ### Real-World Harness Edge Cases Explicitly Handled
-- **Grok Build double-firing guard:** Checks `GROK_HOOK_EVENT` so `~/.claude/settings.json` hooks never fire twice inside Grok Build, and delivers context on `PostToolUse` where Grok accepts `additionalContext`.
+- **Grok Build double-firing & deferred delivery:** Wires `SessionStart`, `PostToolUse`, `Stop`, and `PreCompact`, checks `GROK_HOOK_EVENT` so `~/.claude/settings.json` hooks never double-fire inside Grok Build, and delivers staged session context on `PostToolUse` where Grok CLI accepts `additionalContext`.
 - **Antigravity (`agy`):** Hooks `PreInvocation` (its context-injection lifecycle point) with camelCase payload parsing.
 - **Cursor / Grok Build compaction:** Hooks `preCompact` so session context re-arms cleanly after context compaction.
 - **Qwen Code strict timeouts:** Uses millisecond timeout units (`30000`) and `< 5 ms` compiled Rust startup so hooks never get killed before boot (where Node.js hooks die).

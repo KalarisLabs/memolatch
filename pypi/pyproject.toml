@@ -1,0 +1,49 @@
+# Thin PyPI / uvx metadata stub for MemoLatch (NOT published yet).
+# Future releases will bundle the compiled single-binary Rust CLI (`memolatch`)
+# via `maturin` (`bindings = "bin"`) so `uvx memolatch` runs the native binary
+# with zero Python runtime dependencies.
+
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "memolatch"
+version = "0.0.1"
+description = "One local, zero-LLM, Obsidian-style memory vault shared by every coding agent on your computer."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Kalaris Labs", email = "hello@kalarislabs.com" }]
+keywords = [
+    "agent-memory",
+    "ai-agents",
+    "obsidian",
+    "markdown",
+    "sqlite",
+    "local-first",
+    "zero-mcp",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/KalarisLabs/memolatch"
+Repository = "https://github.com/KalarisLabs/memolatch"
+Issues = "https://github.com/KalarisLabs/memolatch/issues"
+
+[tool.maturin]
+manifest-path = "../crates/memolatch-cli/Cargo.toml"
+bindings = "bin"
+strip = true
+locked = true

@@ -1,0 +1,45 @@
+{
+  "name": "memolatch",
+  "version": "0.0.1",
+  "description": "Thin zero-dependency CLI launcher for MemoLatch — one local, zero-LLM, Obsidian-style memory vault shared by every coding agent.",
+  "license": "MIT",
+  "author": "Kalaris Labs <hello@kalarislabs.com>",
+  "homepage": "https://github.com/KalarisLabs/memolatch",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KalarisLabs/memolatch.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KalarisLabs/memolatch/issues"
+  },
+  "bin": {
+    "memolatch": "bin/memolatch.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "files": [
+    "bin/memolatch.js"
+  ],
+  "dependencies": {},
+  "keywords": [
+    "agent-memory",
+    "ai-agents",
+    "obsidian",
+    "markdown",
+    "sqlite",
+    "local-first",
+    "zero-mcp",
+    "claude-code",
+    "codex"
+  ]
+}

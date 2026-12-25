@@ -1,0 +1,2153 @@
+//! Bundled SQLite WAL + external-content FTS5 BM25 index, bi-temporal lineage
+//! DAG, SHA-256 hash-chained `audit_ledger`, and event dedup ring.
+//!
+//! # Concurrency Contract
+//! - Read paths (`context`, `recall`, `status`, `read-ref`, `doctor`) MUST use
+//!   [`IndexDb::open_read_only`], which opens with `SQLITE_OPEN_READ_ONLY`,
+//!   `PRAGMA query_only = ON`, and `PRAGMA busy_timeout = 15000`.
+//! - Write paths MUST use [`IndexDb::open_read_write`], which sets
+//!   `PRAGMA busy_timeout = 15000` **before** `PRAGMA journal_mode = WAL`, and
+//!   executes every mutation inside `TransactionBehavior::Immediate`
+//!   (`BEGIN IMMEDIATE`), never `BEGIN DEFERRED`.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::Path;
+use std::str::FromStr;
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::SCHEMA_VERSION;
+use crate::error::{MemolatchError, Result};
+use crate::types::{
+    AuditLedgerEntry, EntryKind, EntryStatus, EvidenceRef, FileAnchor, Freshness, Lane,
+    LineageEdge, LineageRelation, MemoryEntry, RecallHit, RecallQuery, Role, Scope, SourceSystem,
+    TrustTier,
+};
+
+/// Genesis `prev_hash` for the first entry (`seq == 1`) in `audit_ledger`.
+pub const GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Maximum number of recent deduplication keys retained in `hook_dedup`.
+pub const HOOK_DEDUP_MAX_ROWS: usize = 256;
+
+/// Maximum number of FTS5 tokens extracted from a single recall query.
+const MAX_FTS_TOKENS: usize = 32;
+
+/// Cached metadata for a single Obsidian Markdown file in the vault, enabling
+/// stat-first incremental sync without re-hashing unchanged files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFileRecord {
+    /// Vault-relative normalized POSIX path (e.g., `global/rules.md`).
+    pub rel_path: String,
+    /// BLAKE3 lower-hex digest of the file's contents.
+    pub blake3_hex: String,
+    /// Filesystem modification timestamp in nanoseconds since Unix epoch.
+    pub mtime_ns: i64,
+    /// File size in bytes.
+    pub byte_len: u64,
+    /// UTC Unix epoch milliseconds when this file was last indexed.
+    pub last_synced_ms: i64,
+}
+
+/// Persisted wiring state for a connected coding-agent harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessStateRecord {
+    /// Canonical harness identifier (e.g., `"claude-code"`, `"codex"`).
+    pub harness_id: String,
+    /// Absolute or normalized path to the wired harness configuration file.
+    pub config_path: String,
+    /// Wiring mode (e.g., `"hooks+skill"`, `"skill+rules"`, `"policy"`).
+    pub wired_mode: String,
+    /// BLAKE3 lower-hex digest of the installed skill/hook artifact.
+    pub installed_blake3: String,
+    /// RFC-3339 UTC timestamp when the harness was last wired.
+    pub wired_at: String,
+}
+
+/// Detailed status count breakdown across the vault or a single project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DetailedStatusCounts {
+    /// Total memories indexed (active + superseded + invalidated).
+    pub total_entries: usize,
+    /// Active memories in scope.
+    pub active_entries: usize,
+    /// Active global memories.
+    pub global_count: usize,
+    /// Active project memories (for the requested project, or all projects if `None`).
+    pub project_count: usize,
+    /// Active Lane A facts.
+    pub lane_a_count: usize,
+    /// Active Lane B human rules/decisions.
+    pub lane_b_count: usize,
+    /// Active Lane C entries (confirmed + advisory).
+    pub lane_c_count: usize,
+    /// Active Lane C confirmed lessons.
+    pub lane_c_confirmed_count: usize,
+    /// Active Lane C unconfirmed advisories.
+    pub lane_c_advisory_count: usize,
+    /// Active entries with `Freshness::Fresh`.
+    pub fresh_count: usize,
+    /// Active entries with `Freshness::Stale`.
+    pub stale_count: usize,
+    /// Active entries with `Freshness::Expired`.
+    pub expired_count: usize,
+    /// Historical entries with `EntryStatus::Superseded`.
+    pub superseded_count: usize,
+    /// Total immutable evidence receipts in `evidence_refs`.
+    pub evidence_ref_count: usize,
+    /// Distinct non-null `project_id`s present in `memories`.
+    pub distinct_projects: usize,
+}
+
+/// High-speed bundled SQLite WAL + FTS5 index handle for MemoLatch.
+#[derive(Debug)]
+pub struct IndexDb {
+    conn: Connection,
+    read_only: bool,
+}
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_files (
+    rel_path       TEXT PRIMARY KEY,
+    blake3_hex     TEXT NOT NULL,
+    mtime_ns       INTEGER NOT NULL,
+    byte_len       INTEGER NOT NULL,
+    last_synced_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS evidence_refs (
+    ref_id           TEXT PRIMARY KEY,
+    project_id       TEXT,
+    repo_slug        TEXT,
+    harness          TEXT NOT NULL,
+    source_system    TEXT NOT NULL,
+    role             TEXT NOT NULL,
+    content_sha256   TEXT NOT NULL,
+    inbox_rel_path   TEXT NOT NULL,
+    git_commit       TEXT,
+    observed_at      TEXT NOT NULL,
+    observed_ms      INTEGER NOT NULL,
+    stale_after_ms   INTEGER,
+    expired_after_ms INTEGER,
+    revoked_at       TEXT,
+    revoke_reason    TEXT,
+    orchestrator     TEXT,
+    session_id       TEXT,
+    command          TEXT,
+    exit_code        INTEGER,
+    content_blake3   TEXT NOT NULL DEFAULT '',
+    byte_len         INTEGER NOT NULL DEFAULT 0,
+    excerpt          TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_evidence_refs_project
+    ON evidence_refs(project_id, observed_ms DESC);
+
+CREATE TABLE IF NOT EXISTS memories (
+    rowid                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                      TEXT UNIQUE NOT NULL,
+    scope                   TEXT NOT NULL,
+    project_id              TEXT,
+    repo_slug               TEXT,
+    lane                    TEXT NOT NULL,
+    kind                    TEXT NOT NULL,
+    trust_tier              TEXT NOT NULL,
+    status                  TEXT NOT NULL,
+    freshness               TEXT NOT NULL,
+    title                   TEXT NOT NULL,
+    body                    TEXT NOT NULL,
+    tags_json               TEXT NOT NULL,
+    anchors_json            TEXT NOT NULL,
+    source_refs_json        TEXT NOT NULL,
+    created_by              TEXT NOT NULL,
+    orchestrator            TEXT,
+    session_id              TEXT,
+    worktree_branch         TEXT,
+    confirm_count           INTEGER NOT NULL DEFAULT 1,
+    usefulness_hits         INTEGER NOT NULL DEFAULT 0,
+    valid_from              TEXT NOT NULL,
+    valid_to                TEXT,
+    ingested_at             TEXT NOT NULL,
+    superseded_at           TEXT,
+    md_rel_path             TEXT NOT NULL,
+    entry_blake3            TEXT NOT NULL,
+    wikilinks_json          TEXT NOT NULL DEFAULT '[]',
+    source_system           TEXT NOT NULL DEFAULT 'cli',
+    worktree_head_sha       TEXT,
+    supersedes_id           TEXT,
+    superseded_by_id        TEXT,
+    confirmed_sessions_json TEXT NOT NULL DEFAULT '[]',
+    ttl_seconds             INTEGER,
+    verified_at             TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_scope_proj_status_lane
+    ON memories(scope, project_id, status, lane);
+
+CREATE INDEX IF NOT EXISTS idx_memories_md_rel_path
+    ON memories(md_rel_path);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    title,
+    tags_json,
+    body,
+    anchors_json,
+    content='memories',
+    content_rowid='rowid',
+    tokenize="porter unicode61 tokenchars '-_./:'"
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, title, tags_json, body, anchors_json)
+    VALUES (new.rowid, new.title, new.tags_json, new.body, new.anchors_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, title, tags_json, body, anchors_json)
+    VALUES ('delete', old.rowid, old.title, old.tags_json, old.body, old.anchors_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, title, tags_json, body, anchors_json)
+    VALUES ('delete', old.rowid, old.title, old.tags_json, old.body, old.anchors_json);
+    INSERT INTO memories_fts(rowid, title, tags_json, body, anchors_json)
+    VALUES (new.rowid, new.title, new.tags_json, new.body, new.anchors_json);
+END;
+
+CREATE TABLE IF NOT EXISTS lineage_edges (
+    from_id    TEXT NOT NULL,
+    to_id      TEXT NOT NULL,
+    relation   TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_id, to_id, relation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_lineage_from ON lineage_edges(from_id);
+CREATE INDEX IF NOT EXISTS idx_lineage_to   ON lineage_edges(to_id);
+
+CREATE TABLE IF NOT EXISTS audit_ledger (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc  TEXT NOT NULL,
+    event_type     TEXT NOT NULL,
+    harness        TEXT NOT NULL,
+    payload_json   TEXT NOT NULL,
+    prev_hash      TEXT NOT NULL,
+    entry_hash     TEXT NOT NULL,
+    target_id      TEXT NOT NULL DEFAULT '',
+    orchestrator   TEXT,
+    session_id     TEXT,
+    payload_sha256 TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS harness_state (
+    harness_id       TEXT PRIMARY KEY,
+    config_path      TEXT NOT NULL,
+    wired_mode       TEXT NOT NULL,
+    installed_blake3 TEXT NOT NULL,
+    wired_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hook_dedup (
+    dedup_key TEXT PRIMARY KEY,
+    seen_ms   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hook_dedup_seen_ms
+    ON hook_dedup(seen_ms DESC);
+"#;
+
+const MEMORY_SELECT_COLS: &str = "\
+    m.id, m.scope, m.project_id, m.repo_slug, m.lane, m.kind, m.trust_tier, \
+    m.status, m.freshness, m.title, m.body, m.tags_json, m.anchors_json, \
+    m.source_refs_json, m.created_by, m.orchestrator, m.session_id, \
+    m.worktree_branch, m.confirm_count, m.usefulness_hits, m.valid_from, \
+    m.valid_to, m.ingested_at, m.superseded_at, m.md_rel_path, m.entry_blake3, \
+    m.wikilinks_json, m.source_system, m.worktree_head_sha, m.supersedes_id, \
+    m.superseded_by_id, m.confirmed_sessions_json, m.ttl_seconds, m.verified_at";
+
+const UPSERT_MEMORY_SQL: &str = "\
+    INSERT INTO memories (
+        id, scope, project_id, repo_slug, lane, kind, trust_tier, status,
+        freshness, title, body, tags_json, anchors_json, source_refs_json,
+        created_by, orchestrator, session_id, worktree_branch, confirm_count,
+        usefulness_hits, valid_from, valid_to, ingested_at, superseded_at,
+        md_rel_path, entry_blake3, wikilinks_json, source_system,
+        worktree_head_sha, supersedes_id, superseded_by_id,
+        confirmed_sessions_json, ttl_seconds, verified_at
+    ) VALUES (
+        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+        ?9, ?10, ?11, ?12, ?13, ?14,
+        ?15, ?16, ?17, ?18, ?19,
+        0, ?20, ?21, ?22, ?23,
+        ?24, ?25, ?26, ?27,
+        ?28, ?29, ?30,
+        ?31, ?32, ?33
+    )
+    ON CONFLICT(id) DO UPDATE SET
+        scope                   = excluded.scope,
+        project_id              = excluded.project_id,
+        repo_slug               = excluded.repo_slug,
+        lane                    = excluded.lane,
+        kind                    = excluded.kind,
+        trust_tier              = excluded.trust_tier,
+        status                  = excluded.status,
+        freshness               = excluded.freshness,
+        title                   = excluded.title,
+        body                    = excluded.body,
+        tags_json               = excluded.tags_json,
+        anchors_json            = excluded.anchors_json,
+        source_refs_json        = excluded.source_refs_json,
+        created_by              = excluded.created_by,
+        orchestrator            = excluded.orchestrator,
+        session_id              = excluded.session_id,
+        worktree_branch         = excluded.worktree_branch,
+        confirm_count           = MAX(memories.confirm_count, excluded.confirm_count),
+        valid_from              = excluded.valid_from,
+        valid_to                = excluded.valid_to,
+        ingested_at             = excluded.ingested_at,
+        superseded_at           = COALESCE(excluded.superseded_at, memories.superseded_at),
+        md_rel_path             = excluded.md_rel_path,
+        entry_blake3            = excluded.entry_blake3,
+        wikilinks_json          = excluded.wikilinks_json,
+        source_system           = excluded.source_system,
+        worktree_head_sha       = excluded.worktree_head_sha,
+        supersedes_id           = excluded.supersedes_id,
+        superseded_by_id        = excluded.superseded_by_id,
+        confirmed_sessions_json = excluded.confirmed_sessions_json,
+        ttl_seconds             = excluded.ttl_seconds,
+        verified_at             = excluded.verified_at";
+
+impl IndexDb {
+    /// Opens an existing SQLite index in strict read-only mode (`SQLITE_OPEN_READ_ONLY`,
+    /// `PRAGMA query_only = ON`, `PRAGMA busy_timeout = 15000`).
+    ///
+    /// On 64-bit Unix targets, enables a 64 MiB read-only `mmap_size`; on Windows
+    /// and 32-bit platforms, memory mapping is intentionally omitted so atomic
+    /// database replacement is never blocked by OS file mappings.
+    pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 15000;
+             PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            conn.execute_batch("PRAGMA mmap_size = 67108864;")?;
+        }
+        Ok(Self {
+            conn,
+            read_only: true,
+        })
+    }
+
+    /// Opens or creates the SQLite index in WAL read-write mode, setting
+    /// `PRAGMA busy_timeout = 15000` **before** any `PRAGMA journal_mode = WAL`
+    /// transition, and initializes the complete v1 schema only when missing or
+    /// outdated (zero write transactions on already-initialized databases).
+    pub fn open_read_write(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        // ORDER MATTERS: busy_timeout MUST precede any journal_mode = WAL write.
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 15000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 16777216;",
+        )?;
+
+        let current_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !current_mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
+
+        let schema_ready = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u32>().ok())
+            == Some(SCHEMA_VERSION);
+
+        let mut db = Self {
+            conn,
+            read_only: false,
+        };
+        if !schema_ready {
+            db.init_schema()?;
+        }
+        Ok(db)
+    }
+
+    /// Returns `true` if this handle was opened via [`Self::open_read_only`].
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns a shared reference to the underlying `rusqlite::Connection`.
+    pub const fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Starts a write transaction using `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`),
+    /// avoiding WAL deferred-upgrade `SQLITE_BUSY` failures.
+    fn begin_immediate(&mut self) -> Result<Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    /// Idempotently creates all tables, indexes, external-content FTS5 virtual
+    /// table, and sync triggers inside a single `BEGIN IMMEDIATE` transaction,
+    /// recording `schema_version = 1` in `meta`.
+    pub fn init_schema(&mut self) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute_batch(SCHEMA_SQL)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the recorded `schema_version` from `meta`.
+    pub fn schema_version(&self) -> Result<u32> {
+        let raw = self.get_meta("schema_version")?.ok_or_else(|| {
+            MemolatchError::Config("missing schema_version in SQLite meta table".to_string())
+        })?;
+        raw.parse::<u32>()
+            .map_err(|err| MemolatchError::Config(format!("invalid schema_version '{raw}': {err}")))
+    }
+
+    /// Fetches a metadata value by key from `meta`.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let val = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Inserts or updates a metadata key/value pair inside `BEGIN IMMEDIATE`.
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![key, value],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Vault file stat/hash cache (`vault_files`)
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a vault Markdown file cache record.
+    pub fn upsert_vault_file(&mut self, file: &VaultFileRecord) -> Result<()> {
+        let byte_len = i64::try_from(file.byte_len).map_err(|_| {
+            MemolatchError::InvalidInput(format!("byte_len exceeds i64 range: {}", file.byte_len))
+        })?;
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "INSERT INTO vault_files (rel_path, blake3_hex, mtime_ns, byte_len, last_synced_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(rel_path) DO UPDATE SET
+                 blake3_hex     = excluded.blake3_hex,
+                 mtime_ns       = excluded.mtime_ns,
+                 byte_len       = excluded.byte_len,
+                 last_synced_ms = excluded.last_synced_ms",
+            rusqlite::params![
+                file.rel_path,
+                file.blake3_hex,
+                file.mtime_ns,
+                byte_len,
+                file.last_synced_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retrieves a cached vault file record by vault-relative path.
+    pub fn get_vault_file(&self, rel_path: &str) -> Result<Option<VaultFileRecord>> {
+        let record = self
+            .conn
+            .query_row(
+                "SELECT rel_path, blake3_hex, mtime_ns, byte_len, last_synced_ms
+                 FROM vault_files WHERE rel_path = ?1",
+                [rel_path],
+                row_to_vault_file,
+            )
+            .optional()?;
+        Ok(record)
+    }
+
+    /// Lists all cached vault file records ordered deterministically by `rel_path`.
+    pub fn list_vault_files(&self) -> Result<Vec<VaultFileRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rel_path, blake3_hex, mtime_ns, byte_len, last_synced_ms
+             FROM vault_files ORDER BY rel_path ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_vault_file)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a vault file cache record; returns `true` if a row was removed.
+    pub fn delete_vault_file(&mut self, rel_path: &str) -> Result<bool> {
+        let tx = self.begin_immediate()?;
+        let affected = tx.execute("DELETE FROM vault_files WHERE rel_path = ?1", [rel_path])?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable evidence receipts (`evidence_refs`)
+    // -------------------------------------------------------------------------
+
+    /// Inserts (or idempotently updates) an immutable evidence receipt record.
+    pub fn insert_evidence_ref(&mut self, evidence: &EvidenceRef) -> Result<()> {
+        let byte_len = i64::try_from(evidence.byte_len).map_err(|_| {
+            MemolatchError::InvalidInput(format!(
+                "evidence byte_len exceeds i64 range: {}",
+                evidence.byte_len
+            ))
+        })?;
+        let observed_ms = parse_rfc3339_utc_ms(&evidence.created_at).unwrap_or(0);
+        let harness = evidence.actor_harness.as_deref().unwrap_or("");
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "INSERT INTO evidence_refs (
+                 ref_id, project_id, repo_slug, harness, source_system, role,
+                 content_sha256, inbox_rel_path, git_commit, observed_at,
+                 observed_ms, stale_after_ms, expired_after_ms, revoked_at,
+                 revoke_reason, orchestrator, session_id, command, exit_code,
+                 content_blake3, byte_len, excerpt
+             ) VALUES (
+                 ?1, ?2, NULL, ?3, ?4, ?5,
+                 ?6, ?7, NULL, ?8,
+                 ?9, NULL, NULL, NULL,
+                 NULL, ?10, ?11, ?12, ?13,
+                 ?14, ?15, ?16
+             )
+             ON CONFLICT(ref_id) DO UPDATE SET
+                 project_id     = excluded.project_id,
+                 harness        = excluded.harness,
+                 source_system  = excluded.source_system,
+                 role           = excluded.role,
+                 content_sha256 = excluded.content_sha256,
+                 inbox_rel_path = excluded.inbox_rel_path,
+                 observed_at    = excluded.observed_at,
+                 observed_ms    = excluded.observed_ms,
+                 orchestrator   = excluded.orchestrator,
+                 session_id     = excluded.session_id,
+                 command        = excluded.command,
+                 exit_code      = excluded.exit_code,
+                 content_blake3 = excluded.content_blake3,
+                 byte_len       = excluded.byte_len,
+                 excerpt        = excluded.excerpt",
+            rusqlite::params![
+                evidence.ref_id,
+                evidence.project_id,
+                harness,
+                evidence.source_system.as_str(),
+                evidence.role.as_str(),
+                evidence.sha256,
+                evidence.inbox_path,
+                evidence.created_at,
+                observed_ms,
+                evidence.orchestrator,
+                evidence.session_id,
+                evidence.command,
+                evidence.exit_code,
+                evidence.blake3,
+                byte_len,
+                evidence.excerpt,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retrieves an evidence receipt by `ref_id`.
+    pub fn get_evidence_ref(&self, ref_id: &str) -> Result<Option<EvidenceRef>> {
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT ref_id, role, source_system, project_id, harness,
+                        orchestrator, session_id, command, exit_code,
+                        inbox_rel_path, content_sha256, content_blake3,
+                        byte_len, observed_at, excerpt
+                 FROM evidence_refs WHERE ref_id = ?1",
+                [ref_id],
+                row_to_evidence_ref,
+            )
+            .optional()?;
+        match row_opt {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Marks an evidence receipt as revoked with a timestamp and reason.
+    pub fn revoke_evidence_ref(
+        &mut self,
+        ref_id: &str,
+        revoked_at: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        let affected = tx.execute(
+            "UPDATE evidence_refs
+             SET revoked_at = ?1, revoke_reason = ?2
+             WHERE ref_id = ?3",
+            rusqlite::params![revoked_at, reason, ref_id],
+        )?;
+        if affected == 0 {
+            return Err(MemolatchError::NotFound(format!(
+                "evidence_ref '{ref_id}' not found"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns `Some((revoked_at, revoke_reason))` if the evidence receipt has been revoked.
+    pub fn get_evidence_revocation(&self, ref_id: &str) -> Result<Option<(String, String)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT revoked_at, revoke_reason FROM evidence_refs WHERE ref_id = ?1",
+                [ref_id],
+                |r| {
+                    let at: Option<String> = r.get(0)?;
+                    let reason: Option<String> = r.get(1)?;
+                    Ok((at, reason))
+                },
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(at), reason)) => Some((at, reason.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
+    /// Returns total number of stored evidence receipts.
+    pub fn count_evidence_refs(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM evidence_refs", [], |r| r.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    // -------------------------------------------------------------------------
+    // Memories & FTS5 synchronized index (`memories` + `memories_fts`)
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a single memory entry (keeping `memories_fts` in sync
+    /// via triggers inside `BEGIN IMMEDIATE`).
+    pub fn upsert_memory(&mut self, entry: &MemoryEntry) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        {
+            let mut stmt = tx.prepare(UPSERT_MEMORY_SQL)?;
+            execute_upsert_memory(&mut stmt, entry)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Bulk-upserts multiple memory entries inside a single `BEGIN IMMEDIATE`
+    /// transaction while reusing one prepared statement (fast rebuild path).
+    pub fn upsert_memories_batch(&mut self, entries: &[MemoryEntry]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.begin_immediate()?;
+        {
+            let mut stmt = tx.prepare(UPSERT_MEMORY_SQL)?;
+            for entry in entries {
+                execute_upsert_memory(&mut stmt, entry)?;
+            }
+        }
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    /// Retrieves a single memory entry by its unique `id`.
+    pub fn get_memory(&self, id: &str) -> Result<Option<MemoryEntry>> {
+        let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
+        let parsed = self
+            .conn
+            .query_row(&sql, [id], row_to_memory_entry)
+            .optional()?;
+        match parsed {
+            Some(entry) => Ok(Some(entry?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns `(confirm_count, usefulness_hits)` for a memory entry if it exists.
+    pub fn get_memory_metrics(&self, id: &str) -> Result<Option<(u64, u64)>> {
+        let metrics = self
+            .conn
+            .query_row(
+                "SELECT confirm_count, usefulness_hits FROM memories WHERE id = ?1",
+                [id],
+                |row| {
+                    let c: i64 = row.get(0)?;
+                    let u: i64 = row.get(1)?;
+                    Ok((u64::try_from(c).unwrap_or(0), u64::try_from(u).unwrap_or(0)))
+                },
+            )
+            .optional()?;
+        Ok(metrics)
+    }
+
+    /// Lists all `active` memories matching the optional `scope` and `project_id`,
+    /// ordered deterministically for prompt-cache-safe context rendering.
+    pub fn list_active_memories(
+        &self,
+        scope: Option<Scope>,
+        project_id: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        let mut sql =
+            format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.status = 'active'");
+        let mut params: Vec<SqlValue> = Vec::new();
+
+        match (scope, project_id) {
+            (Some(Scope::Global), _) => {
+                sql.push_str(" AND m.scope = 'global'");
+            }
+            (Some(Scope::Project), Some(pid)) => {
+                sql.push_str(" AND m.scope = 'project' AND m.project_id = ?");
+                params.push(SqlValue::Text(pid.to_string()));
+            }
+            (Some(Scope::Project), None) => {
+                sql.push_str(" AND m.scope = 'project'");
+            }
+            (None, Some(pid)) => {
+                sql.push_str(
+                    " AND (m.scope = 'global' OR (m.scope = 'project' AND m.project_id = ?))",
+                );
+                params.push(SqlValue::Text(pid.to_string()));
+            }
+            (None, None) => {}
+        }
+
+        sql.push_str(" ORDER BY m.lane ASC, m.valid_from DESC, m.id ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), row_to_memory_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Lists all memories (active, superseded, and invalidated) belonging to a
+    /// specific vault-relative Markdown file in a single batch query, ordered
+    /// deterministically by `(valid_from ASC, id ASC)`.
+    pub fn list_memories_by_file(&self, md_rel_path: &str) -> Result<Vec<MemoryEntry>> {
+        let sql = format!(
+            "SELECT {MEMORY_SELECT_COLS}
+             FROM memories m
+             WHERE m.md_rel_path = ?1
+             ORDER BY m.valid_from ASC, m.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([md_rel_path], row_to_memory_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Deletes all memories originating from a specific vault-relative Markdown file.
+    pub fn delete_memories_by_file(&mut self, md_rel_path: &str) -> Result<usize> {
+        let tx = self.begin_immediate()?;
+        let affected = tx.execute("DELETE FROM memories WHERE md_rel_path = ?1", [md_rel_path])?;
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    /// Updates a memory entry's bi-temporal lifecycle status and freshness.
+    pub fn mark_memory_status(
+        &mut self,
+        id: &str,
+        status: EntryStatus,
+        freshness: Freshness,
+        valid_to: Option<&str>,
+        superseded_at: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        let affected = tx.execute(
+            "UPDATE memories
+             SET status        = ?1,
+                 freshness     = ?2,
+                 valid_to      = COALESCE(?3, valid_to),
+                 superseded_at = COALESCE(?4, superseded_at)
+             WHERE id = ?5",
+            rusqlite::params![
+                status.as_str(),
+                freshness.as_str(),
+                valid_to,
+                superseded_at,
+                id,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(MemolatchError::NotFound(format!(
+                "memory entry '{id}' not found"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Increments `confirm_count` for a memory entry and optionally promotes a
+    /// Lane C advisory to `TrustTier::AgentConfirmed` / `EntryKind::Lesson`.
+    ///
+    /// Returns the updated `confirm_count`.
+    pub fn increment_confirm(&mut self, id: &str, promote_to_confirmed: bool) -> Result<u64> {
+        let tx = self.begin_immediate()?;
+        let affected = if promote_to_confirmed {
+            tx.execute(
+                "UPDATE memories
+                 SET confirm_count = confirm_count + 1,
+                     trust_tier    = 'agent_confirmed',
+                     kind          = CASE WHEN kind = 'advisory' THEN 'lesson' ELSE kind END
+                 WHERE id = ?1",
+                [id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE memories
+                 SET confirm_count = confirm_count + 1
+                 WHERE id = ?1",
+                [id],
+            )?
+        };
+        if affected == 0 {
+            return Err(MemolatchError::NotFound(format!(
+                "memory entry '{id}' not found"
+            )));
+        }
+        let count: i64 = tx.query_row(
+            "SELECT confirm_count FROM memories WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Increments `usefulness_hits` for a memory entry and returns the new count.
+    pub fn increment_usefulness(&mut self, id: &str) -> Result<u64> {
+        let tx = self.begin_immediate()?;
+        let affected = tx.execute(
+            "UPDATE memories
+             SET usefulness_hits = usefulness_hits + 1
+             WHERE id = ?1",
+            [id],
+        )?;
+        if affected == 0 {
+            return Err(MemolatchError::NotFound(format!(
+                "memory entry '{id}' not found"
+            )));
+        }
+        let hits: i64 = tx.query_row(
+            "SELECT usefulness_hits FROM memories WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(u64::try_from(hits).unwrap_or(0))
+    }
+
+    // -------------------------------------------------------------------------
+    // Acyclic bi-temporal lineage DAG (`lineage_edges`)
+    // -------------------------------------------------------------------------
+
+    /// Inserts a directed lineage edge `(from_id -> to_id)` after verifying
+    /// via BFS reachability inside `BEGIN IMMEDIATE` that the edge introduces
+    /// neither a self-loop nor a multi-node cycle.
+    ///
+    /// Edge orientation follows Subject-Verb-Object triples from `types.rs`:
+    /// - `ev_1 --grounds--> mem_A` (evidence grounds a memory)
+    /// - `mem_B --derived_from--> mem_A` (`mem_B` depends on `mem_A`)
+    /// - `mem_new --supersedes--> mem_old`
+    /// - `actor_or_mem --confirms--> mem_advisory`
+    pub fn add_lineage_edge(&mut self, edge: &LineageEdge) -> Result<()> {
+        if edge.from_id.is_empty() || edge.to_id.is_empty() {
+            return Err(MemolatchError::InvalidInput(
+                "lineage edge endpoints must be non-empty".to_string(),
+            ));
+        }
+        if edge.from_id == edge.to_id {
+            return Err(MemolatchError::CycleDetected(format!(
+                "self-loop rejected on node '{}'",
+                edge.from_id
+            )));
+        }
+
+        let tx = self.begin_immediate()?;
+
+        // Check whether `edge.from_id` is already reachable from `edge.to_id`.
+        // If `to_id ->* from_id`, adding `from_id -> to_id` would close a cycle.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        visited.insert(edge.to_id.clone());
+        queue.push_back(edge.to_id.clone());
+
+        {
+            let mut stmt = tx.prepare("SELECT to_id FROM lineage_edges WHERE from_id = ?1")?;
+            while let Some(current) = queue.pop_front() {
+                let neighbors = stmt.query_map([&current], |row| row.get::<_, String>(0))?;
+                for next_res in neighbors {
+                    let next = next_res?;
+                    if next == edge.from_id {
+                        return Err(MemolatchError::CycleDetected(format!(
+                            "edge '{}' -> '{}' ({}) creates a lineage cycle",
+                            edge.from_id, edge.to_id, edge.relation
+                        )));
+                    }
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO lineage_edges (from_id, to_id, relation, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                edge.from_id,
+                edge.to_id,
+                edge.relation.as_str(),
+                edge.created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all lineage edges incident to `node_id` (either as `from_id` or `to_id`).
+    pub fn list_lineage_edges(&self, node_id: &str) -> Result<Vec<LineageEdge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT from_id, to_id, relation, created_at
+             FROM lineage_edges
+             WHERE from_id = ?1 OR to_id = ?1
+             ORDER BY created_at ASC, from_id ASC, to_id ASC, relation ASC",
+        )?;
+        let rows = stmt.query_map([node_id], |row| {
+            let from_id: String = row.get(0)?;
+            let to_id: String = row.get(1)?;
+            let rel_str: String = row.get(2)?;
+            let created_at: String = row.get(3)?;
+            Ok((from_id, to_id, rel_str, created_at))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (from_id, to_id, rel_str, created_at) = row?;
+            let relation = LineageRelation::from_str(&rel_str)?;
+            out.push(LineageEdge {
+                from_id,
+                to_id,
+                relation,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Returns all transitive downstream dependents of `start_id` using SQLite
+    /// `WITH RECURSIVE` over `grounds` (`from_id -> to_id`) and `derived_from`
+    /// (`to_id -> from_id`, where child `from_id` is derived from parent `to_id`).
+    ///
+    /// Excludes `start_id` itself and returns deduplicated IDs sorted ascending.
+    pub fn get_descendants_recursive(&self, start_id: &str) -> Result<Vec<String>> {
+        get_descendants_with_conn(&self.conn, start_id)
+    }
+
+    /// Atomically marks active `Fresh` memories in `root_ids` and all of their
+    /// transitive `grounds` / `derived_from` dependents as `Freshness::Stale`
+    /// inside a single `BEGIN IMMEDIATE` transaction, appending a hash-chained
+    /// `stale_cascade` audit record when one or more entries transition.
+    ///
+    /// Returns the sorted list of memory IDs newly marked `STALE`.
+    pub fn mark_stale_cascade(
+        &mut self,
+        root_ids: &[String],
+        reason: &str,
+        harness: &str,
+        now_rfc3339: &str,
+    ) -> Result<Vec<String>> {
+        if root_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self.begin_immediate()?;
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        for root in root_ids {
+            affected.insert(root.clone());
+            for desc in get_descendants_with_conn(&tx, root)? {
+                affected.insert(desc);
+            }
+        }
+
+        let mut marked_stale: Vec<String> = Vec::new();
+        {
+            let mut update_stmt = tx.prepare(
+                "UPDATE memories
+                 SET freshness = 'stale', ingested_at = ?1
+                 WHERE id = ?2 AND status = 'active' AND freshness = 'fresh'",
+            )?;
+            for id in &affected {
+                let changed = update_stmt.execute(rusqlite::params![now_rfc3339, id])?;
+                if changed > 0 {
+                    marked_stale.push(id.clone());
+                }
+            }
+        }
+
+        if !marked_stale.is_empty() {
+            let payload = serde_json::json!({
+                "target_id": root_ids.first().cloned().unwrap_or_default(),
+                "root_ids": root_ids,
+                "marked_stale": marked_stale,
+                "reason": reason,
+            });
+            append_audit_in_tx(&tx, now_rfc3339, "stale_cascade", harness, &payload)?;
+        }
+
+        tx.commit()?;
+        Ok(marked_stale)
+    }
+
+    // -------------------------------------------------------------------------
+    // Read-only multi-signal FTS5 search (`search_fts`)
+    // -------------------------------------------------------------------------
+
+    /// Performs read-only multi-signal FTS5 BM25 recall with safe query escaping,
+    /// weighted `bm25(memories_fts, 10.0, 5.0, 2.0, 1.0)`, scope/lane/freshness/
+    /// usefulness weighting, and empty-query top-active fallback.
+    pub fn search_fts(&self, query: &RecallQuery) -> Result<Vec<RecallHit>> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let trimmed = query.query.trim();
+        if trimmed.is_empty() {
+            return self.search_empty_fallback(query);
+        }
+
+        let tokens = extract_fts_tokens(trimmed);
+        if tokens.is_empty() {
+            // Query contained only punctuation / non-indexable characters: never crash.
+            return Ok(Vec::new());
+        }
+
+        let and_expr = format_fts_expr(&tokens, " AND ");
+        let hits = self.run_fts_query(query, &and_expr)?;
+        if !hits.is_empty() || tokens.len() == 1 {
+            return Ok(hits);
+        }
+
+        // Multi-term fallback to OR when strict AND yields zero hits; BM25 still
+        // ranks documents matching more terms highest.
+        let or_expr = format_fts_expr(&tokens, " OR ");
+        self.run_fts_query(query, &or_expr)
+    }
+
+    fn run_fts_query(&self, query: &RecallQuery, fts_expr: &str) -> Result<Vec<RecallHit>> {
+        let mut sql = format!(
+            "SELECT {MEMORY_SELECT_COLS},
+                    bm25(memories_fts, 10.0, 5.0, 2.0, 1.0) AS rank_bm25,
+                    snippet(memories_fts, 2, '[', ']', '...', 16) AS body_snippet
+             FROM memories_fts
+             JOIN memories m ON m.rowid = memories_fts.rowid
+             WHERE memories_fts MATCH ?"
+        );
+        let mut params: Vec<SqlValue> = vec![SqlValue::Text(fts_expr.to_string())];
+        append_recall_filters(&mut sql, &mut params, query);
+
+        let fetch_limit = i64::try_from(query.limit.saturating_mul(4).max(64)).unwrap_or(64);
+        sql.push_str(" ORDER BY rank_bm25 ASC, m.ingested_at DESC, m.id ASC LIMIT ?");
+        params.push(SqlValue::Integer(fetch_limit));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let entry_res = row_to_memory_entry(row)?;
+            let usefulness_hits: i64 = row.get(19)?;
+            let bm25_raw: f64 = row.get(34)?;
+            let snippet_raw: Option<String> = row.get(35)?;
+            Ok((entry_res, usefulness_hits, bm25_raw, snippet_raw))
+        })?;
+
+        let now_ms = crate::time::now_utc_ms();
+        let mut scored: Vec<RecallHit> = Vec::new();
+        for row in rows {
+            let (entry_res, usefulness_hits, bm25_raw, snippet_raw) = row?;
+            let entry = entry_res?;
+            let (effective_freshness, freshness_note) = effective_freshness_for_ttl(&entry, now_ms);
+            let bm25_pos = (-bm25_raw).max(0.0) + 1.0;
+            let score = compute_recall_score(
+                bm25_pos,
+                &entry,
+                effective_freshness,
+                u64::try_from(usefulness_hits).unwrap_or(0),
+                query.project_id.as_deref(),
+            );
+            let snippet = snippet_raw.filter(|s| !s.trim().is_empty());
+            scored.push(RecallHit {
+                entry,
+                effective_freshness,
+                freshness_note,
+                score,
+                snippet,
+            });
+        }
+
+        sort_and_truncate_hits(&mut scored, query.limit);
+        Ok(scored)
+    }
+
+    fn search_empty_fallback(&self, query: &RecallQuery) -> Result<Vec<RecallHit>> {
+        let mut sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE 1 = 1");
+        let mut params: Vec<SqlValue> = Vec::new();
+        append_recall_filters(&mut sql, &mut params, query);
+
+        let fetch_limit = i64::try_from(query.limit.saturating_mul(4).max(64)).unwrap_or(64);
+        sql.push_str(" ORDER BY m.ingested_at DESC, m.id ASC LIMIT ?");
+        params.push(SqlValue::Integer(fetch_limit));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let entry_res = row_to_memory_entry(row)?;
+            let usefulness_hits: i64 = row.get(19)?;
+            Ok((entry_res, usefulness_hits))
+        })?;
+
+        let now_ms = crate::time::now_utc_ms();
+        let mut scored: Vec<RecallHit> = Vec::new();
+        for row in rows {
+            let (entry_res, usefulness_hits) = row?;
+            let entry = entry_res?;
+            let (effective_freshness, freshness_note) = effective_freshness_for_ttl(&entry, now_ms);
+            let score = compute_recall_score(
+                1.0,
+                &entry,
+                effective_freshness,
+                u64::try_from(usefulness_hits).unwrap_or(0),
+                query.project_id.as_deref(),
+            );
+            scored.push(RecallHit {
+                entry,
+                effective_freshness,
+                freshness_note,
+                score,
+                snippet: None,
+            });
+        }
+
+        sort_and_truncate_hits(&mut scored, query.limit);
+        Ok(scored)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tamper-evident SHA-256 hash-chained audit ledger (`audit_ledger`)
+    // -------------------------------------------------------------------------
+
+    /// Appends a tamper-evident entry to `audit_ledger` inside `BEGIN IMMEDIATE`,
+    /// canonicalizing `payload` with sorted JSON keys and computing
+    /// [`compute_audit_entry_hash`] over `(seq, timestamp_utc, event_type,
+    /// harness, prev_hash, payload_json)`.
+    pub fn append_audit(
+        &mut self,
+        timestamp_utc: &str,
+        event_type: &str,
+        harness: &str,
+        payload: &serde_json::Value,
+    ) -> Result<AuditLedgerEntry> {
+        let tx = self.begin_immediate()?;
+        let entry = append_audit_in_tx(&tx, timestamp_utc, event_type, harness, payload)?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
+    /// Walks the entire `audit_ledger` ordered by `seq ASC` and verifies:
+    /// - contiguous sequence numbers (`1, 2, ...`)
+    /// - `prev_hash` linkage from [`GENESIS_PREV_HASH`]
+    /// - every row's [`compute_audit_entry_hash`] covering `(seq, timestamp_utc,
+    ///   event_type, harness, prev_hash, payload_json)`
+    /// - every row's `payload_sha256` digest
+    ///
+    /// Returns `(entry_count, chain_valid)`.
+    pub fn verify_audit_chain(&self) -> Result<(usize, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, timestamp_utc, event_type, harness, payload_json,
+                    prev_hash, entry_hash, payload_sha256
+             FROM audit_ledger
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let seq: i64 = row.get(0)?;
+            let timestamp_utc: String = row.get(1)?;
+            let event_type: String = row.get(2)?;
+            let harness: String = row.get(3)?;
+            let payload_json: String = row.get(4)?;
+            let prev_hash: String = row.get(5)?;
+            let entry_hash: String = row.get(6)?;
+            let payload_sha256: String = row.get(7)?;
+            Ok((
+                seq,
+                timestamp_utc,
+                event_type,
+                harness,
+                payload_json,
+                prev_hash,
+                entry_hash,
+                payload_sha256,
+            ))
+        })?;
+
+        let mut count: usize = 0;
+        let mut expected_seq: i64 = 1;
+        let mut expected_prev = GENESIS_PREV_HASH.to_string();
+        let mut valid = true;
+
+        for row in rows {
+            let (
+                seq,
+                timestamp_utc,
+                event_type,
+                harness,
+                payload_json,
+                prev_hash,
+                entry_hash,
+                payload_sha256,
+            ) = row?;
+            count += 1;
+            if seq != expected_seq || prev_hash != expected_prev {
+                valid = false;
+            }
+            let computed_entry_hash = compute_audit_entry_hash(
+                seq,
+                &timestamp_utc,
+                &event_type,
+                &harness,
+                &prev_hash,
+                &payload_json,
+            );
+            if computed_entry_hash != entry_hash {
+                valid = false;
+            }
+            if !payload_sha256.is_empty() && sha256_hex(payload_json.as_bytes()) != payload_sha256 {
+                valid = false;
+            }
+            expected_prev = entry_hash;
+            expected_seq = expected_seq.saturating_add(1);
+        }
+
+        Ok((count, valid))
+    }
+
+    /// Lists up to `limit` most recent audit ledger entries ordered newest-first (`seq DESC`).
+    pub fn list_audit_entries(&self, limit: usize) -> Result<Vec<AuditLedgerEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, event_type, target_id, harness, orchestrator, session_id,
+                    payload_sha256, payload_json, prev_hash, entry_hash, timestamp_utc
+             FROM audit_ledger
+             ORDER BY seq DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([lim], |row| {
+            let seq: i64 = row.get(0)?;
+            let action: String = row.get(1)?;
+            let target_id: String = row.get(2)?;
+            let harness: String = row.get(3)?;
+            let orchestrator: Option<String> = row.get(4)?;
+            let session_id: Option<String> = row.get(5)?;
+            let payload_sha256_col: String = row.get(6)?;
+            let payload_json: String = row.get(7)?;
+            let prev_hash: String = row.get(8)?;
+            let entry_hash: String = row.get(9)?;
+            let created_at: String = row.get(10)?;
+            let payload_sha256 = if payload_sha256_col.is_empty() {
+                sha256_hex(payload_json.as_bytes())
+            } else {
+                payload_sha256_col
+            };
+            Ok(AuditLedgerEntry {
+                seq,
+                action,
+                target_id,
+                actor_harness: non_empty_opt(harness),
+                orchestrator,
+                session_id,
+                payload_sha256,
+                prev_hash,
+                entry_hash,
+                created_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Hook deduplication ring (`hook_dedup`) & harness state (`harness_state`)
+    // -------------------------------------------------------------------------
+
+    /// Checks whether `key` was already recorded in `hook_dedup`.
+    ///
+    /// - Returns `Ok(true)` if `key` was already seen (refreshing `seen_ms`).
+    /// - Returns `Ok(false)` if `key` is fresh, recording it and pruning the
+    ///   ring to retain at most [`HOOK_DEDUP_MAX_ROWS`] (256) most recent keys.
+    pub fn check_and_record_dedup(&mut self, key: &str, now_ms: i64) -> Result<bool> {
+        let tx = self.begin_immediate()?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM hook_dedup WHERE dedup_key = ?1",
+                [key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if exists {
+            tx.execute(
+                "UPDATE hook_dedup SET seen_ms = ?1 WHERE dedup_key = ?2",
+                rusqlite::params![now_ms, key],
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+
+        tx.execute(
+            "INSERT INTO hook_dedup (dedup_key, seen_ms) VALUES (?1, ?2)",
+            rusqlite::params![key, now_ms],
+        )?;
+        let keep = i64::try_from(HOOK_DEDUP_MAX_ROWS).unwrap_or(256);
+        tx.execute(
+            "DELETE FROM hook_dedup
+             WHERE dedup_key NOT IN (
+                 SELECT dedup_key FROM hook_dedup
+                 ORDER BY seen_ms DESC, dedup_key DESC
+                 LIMIT ?1
+             )",
+            [keep],
+        )?;
+        tx.commit()?;
+        Ok(false)
+    }
+
+    /// Returns the current number of entries in `hook_dedup`.
+    pub fn count_dedup_rows(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM hook_dedup", [], |r| r.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Inserts or updates a connected harness wiring record.
+    pub fn upsert_harness_state(&mut self, state: &HarnessStateRecord) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "INSERT INTO harness_state (
+                 harness_id, config_path, wired_mode, installed_blake3, wired_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(harness_id) DO UPDATE SET
+                 config_path      = excluded.config_path,
+                 wired_mode       = excluded.wired_mode,
+                 installed_blake3 = excluded.installed_blake3,
+                 wired_at         = excluded.wired_at",
+            rusqlite::params![
+                state.harness_id,
+                state.config_path,
+                state.wired_mode,
+                state.installed_blake3,
+                state.wired_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all wired harness state records ordered deterministically by `harness_id`.
+    pub fn list_harness_states(&self) -> Result<Vec<HarnessStateRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT harness_id, config_path, wired_mode, installed_blake3, wired_at
+             FROM harness_state
+             ORDER BY harness_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HarnessStateRecord {
+                harness_id: row.get(0)?,
+                config_path: row.get(1)?,
+                wired_mode: row.get(2)?,
+                installed_blake3: row.get(3)?,
+                wired_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a harness wiring record; returns `true` if a row was deleted.
+    pub fn delete_harness_state(&mut self, harness_id: &str) -> Result<bool> {
+        let tx = self.begin_immediate()?;
+        let affected = tx.execute(
+            "DELETE FROM harness_state WHERE harness_id = ?1",
+            [harness_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Atomic full rebuild helper
+    // -------------------------------------------------------------------------
+
+    /// Atomically clears all Markdown-derived index tables (`memories`,
+    /// `memories_fts`, `vault_files`, `lineage_edges`) inside a single
+    /// `BEGIN IMMEDIATE` transaction while preserving `meta`, `audit_ledger`,
+    /// `evidence_refs`, `harness_state`, and `hook_dedup`.
+    pub fn clear_derived_tables(&mut self) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute("DELETE FROM memories", [])?;
+        tx.execute(
+            "INSERT INTO memories_fts(memories_fts) VALUES('rebuild')",
+            [],
+        )?;
+        tx.execute("DELETE FROM vault_files", [])?;
+        tx.execute("DELETE FROM lineage_edges", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Status counts & statistics
+    // -------------------------------------------------------------------------
+
+    /// Computes summary counts of active memories as the 7-tuple:
+    /// `(global, project, lane_a, lane_b, lane_c, fresh, stale)`.
+    ///
+    /// When `project_id` is `Some(pid)`, project-scoped counts are restricted to
+    /// `pid` alongside all global entries.
+    pub fn compute_status_counts(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<(usize, usize, usize, usize, usize, usize, usize)> {
+        let d = self.compute_detailed_counts(project_id)?;
+        Ok((
+            d.global_count,
+            d.project_count,
+            d.lane_a_count,
+            d.lane_b_count,
+            d.lane_c_count,
+            d.fresh_count,
+            d.stale_count,
+        ))
+    }
+
+    /// Computes a full breakdown of vault/project memory and evidence statistics
+    /// suitable for populating [`crate::types::VaultStatus`].
+    pub fn compute_detailed_counts(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<DetailedStatusCounts> {
+        let (where_clause, params): (&str, Vec<SqlValue>) = match project_id {
+            Some(pid) => (
+                "WHERE scope = 'global' OR (scope = 'project' AND project_id = ?1)",
+                vec![SqlValue::Text(pid.to_string())],
+            ),
+            None => ("", Vec::new()),
+        };
+
+        let sql = format!(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND scope = 'global' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND scope = 'project' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND lane = 'A' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND lane = 'B' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND lane = 'C' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND lane = 'C' AND (trust_tier = 'agent_confirmed' OR kind = 'lesson') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND lane = 'C' AND NOT (trust_tier = 'agent_confirmed' OR kind = 'lesson') THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND freshness = 'fresh' AND (valid_to IS NULL OR valid_to > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND freshness = 'stale' AND (valid_to IS NULL OR valid_to > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'active' AND (freshness = 'expired' OR (valid_to IS NOT NULL AND valid_to <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0)
+             FROM memories {where_clause}"
+        );
+
+        let mut counts = self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(params), |row| {
+                let get_u = |idx: usize| -> rusqlite::Result<usize> {
+                    let v: i64 = row.get(idx)?;
+                    Ok(usize::try_from(v).unwrap_or(0))
+                };
+                Ok(DetailedStatusCounts {
+                    total_entries: get_u(0)?,
+                    active_entries: get_u(1)?,
+                    global_count: get_u(2)?,
+                    project_count: get_u(3)?,
+                    lane_a_count: get_u(4)?,
+                    lane_b_count: get_u(5)?,
+                    lane_c_count: get_u(6)?,
+                    lane_c_confirmed_count: get_u(7)?,
+                    lane_c_advisory_count: get_u(8)?,
+                    fresh_count: get_u(9)?,
+                    stale_count: get_u(10)?,
+                    expired_count: get_u(11)?,
+                    superseded_count: get_u(12)?,
+                    evidence_ref_count: 0,
+                    distinct_projects: 0,
+                })
+            })?;
+
+        counts.evidence_ref_count = self.count_evidence_refs()?;
+        let proj_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT project_id) FROM memories WHERE project_id IS NOT NULL AND project_id != ''",
+            [],
+            |r| r.get(0),
+        )?;
+        counts.distinct_projects = usize::try_from(proj_count).unwrap_or(0);
+        Ok(counts)
+    }
+}
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry) -> Result<()> {
+    let tags_json = serde_json::to_string(&entry.tags)?;
+    let anchors_json = serde_json::to_string(&entry.anchors)?;
+    let source_refs_json = serde_json::to_string(&entry.evidence_refs)?;
+    let wikilinks_json = serde_json::to_string(&entry.wikilinks)?;
+    let confirmed_sessions_json = serde_json::to_string(&entry.confirmed_sessions)?;
+    let confirm_count = i64::try_from(entry.confirmed_sessions.len().max(1)).unwrap_or(1);
+    let ttl_seconds = entry
+        .ttl_seconds
+        .map(|v| {
+            i64::try_from(v).map_err(|_| {
+                MemolatchError::InvalidInput(format!("ttl_seconds exceeds i64 range: {v}"))
+            })
+        })
+        .transpose()?;
+    let superseded_at = if entry.status == EntryStatus::Superseded {
+        Some(entry.updated_at.as_str())
+    } else {
+        None
+    };
+
+    stmt.execute(rusqlite::params![
+        entry.id,
+        entry.scope.as_str(),
+        entry.project_id,
+        entry.project_slug,
+        entry.lane.as_str(),
+        entry.kind.as_str(),
+        entry.trust_tier.as_str(),
+        entry.status.as_str(),
+        entry.freshness.as_str(),
+        entry.title,
+        entry.body,
+        tags_json,
+        anchors_json,
+        source_refs_json,
+        entry.actor_harness.as_deref().unwrap_or(""),
+        entry.orchestrator,
+        entry.session_id,
+        entry.worktree_branch,
+        confirm_count,
+        entry.created_at,
+        entry.expires_at,
+        entry.updated_at,
+        superseded_at,
+        entry.source_file.as_deref().unwrap_or(""),
+        entry.content_blake3.as_deref().unwrap_or(""),
+        wikilinks_json,
+        entry.source_system.as_str(),
+        entry.worktree_head_sha,
+        entry.supersedes_id,
+        entry.superseded_by_id,
+        confirmed_sessions_json,
+        ttl_seconds,
+        entry.verified_at,
+    ])?;
+    Ok(())
+}
+
+fn row_to_vault_file(row: &Row<'_>) -> rusqlite::Result<VaultFileRecord> {
+    let byte_len_i64: i64 = row.get(3)?;
+    Ok(VaultFileRecord {
+        rel_path: row.get(0)?,
+        blake3_hex: row.get(1)?,
+        mtime_ns: row.get(2)?,
+        byte_len: u64::try_from(byte_len_i64).unwrap_or(0),
+        last_synced_ms: row.get(4)?,
+    })
+}
+
+fn row_to_evidence_ref(row: &Row<'_>) -> rusqlite::Result<Result<EvidenceRef>> {
+    let ref_id: String = row.get(0)?;
+    let role_str: String = row.get(1)?;
+    let source_system_str: String = row.get(2)?;
+    let project_id: Option<String> = row.get(3)?;
+    let harness: String = row.get(4)?;
+    let orchestrator: Option<String> = row.get(5)?;
+    let session_id: Option<String> = row.get(6)?;
+    let command: Option<String> = row.get(7)?;
+    let exit_code: Option<i32> = row.get(8)?;
+    let inbox_path: String = row.get(9)?;
+    let sha256: String = row.get(10)?;
+    let blake3: String = row.get(11)?;
+    let byte_len_i64: i64 = row.get(12)?;
+    let created_at: String = row.get(13)?;
+    let excerpt: Option<String> = row.get(14)?;
+
+    let parsed = (|| -> Result<EvidenceRef> {
+        Ok(EvidenceRef {
+            ref_id,
+            role: Role::from_str(&role_str)?,
+            source_system: SourceSystem::from_str(&source_system_str)?,
+            project_id,
+            actor_harness: non_empty_opt(harness),
+            orchestrator,
+            session_id,
+            command,
+            exit_code,
+            inbox_path,
+            sha256,
+            blake3,
+            byte_len: u64::try_from(byte_len_i64).unwrap_or(0),
+            created_at,
+            excerpt,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn row_to_memory_entry(row: &Row<'_>) -> rusqlite::Result<Result<MemoryEntry>> {
+    let id: String = row.get(0)?;
+    let scope_str: String = row.get(1)?;
+    let project_id: Option<String> = row.get(2)?;
+    let project_slug: Option<String> = row.get(3)?;
+    let lane_str: String = row.get(4)?;
+    let kind_str: String = row.get(5)?;
+    let trust_str: String = row.get(6)?;
+    let status_str: String = row.get(7)?;
+    let freshness_str: String = row.get(8)?;
+    let title: String = row.get(9)?;
+    let body: String = row.get(10)?;
+    let tags_json: String = row.get(11)?;
+    let anchors_json: String = row.get(12)?;
+    let source_refs_json: String = row.get(13)?;
+    let created_by: String = row.get(14)?;
+    let orchestrator: Option<String> = row.get(15)?;
+    let session_id: Option<String> = row.get(16)?;
+    let worktree_branch: Option<String> = row.get(17)?;
+    // 18 = confirm_count, 19 = usefulness_hits
+    let valid_from: String = row.get(20)?;
+    let valid_to: Option<String> = row.get(21)?;
+    let ingested_at: String = row.get(22)?;
+    // 23 = superseded_at
+    let md_rel_path: String = row.get(24)?;
+    let entry_blake3: String = row.get(25)?;
+    let wikilinks_json: String = row.get(26)?;
+    let source_system_str: String = row.get(27)?;
+    let worktree_head_sha: Option<String> = row.get(28)?;
+    let supersedes_id: Option<String> = row.get(29)?;
+    let superseded_by_id: Option<String> = row.get(30)?;
+    let confirmed_sessions_json: String = row.get(31)?;
+    let ttl_seconds_i64: Option<i64> = row.get(32)?;
+    let verified_at: Option<String> = row.get(33)?;
+
+    let parsed = (|| -> Result<MemoryEntry> {
+        let tags: Vec<String> = serde_json::from_str(&tags_json)?;
+        let anchors: Vec<FileAnchor> = serde_json::from_str(&anchors_json)?;
+        let evidence_refs: Vec<String> = serde_json::from_str(&source_refs_json)?;
+        let wikilinks: Vec<String> = serde_json::from_str(&wikilinks_json)?;
+        let confirmed_sessions: Vec<String> = serde_json::from_str(&confirmed_sessions_json)?;
+
+        Ok(MemoryEntry {
+            id,
+            lane: Lane::from_str(&lane_str)?,
+            kind: EntryKind::from_str(&kind_str)?,
+            scope: Scope::from_str(&scope_str)?,
+            project_id,
+            project_slug,
+            title,
+            body,
+            tags,
+            wikilinks,
+            trust_tier: TrustTier::from_str(&trust_str)?,
+            status: EntryStatus::from_str(&status_str)?,
+            freshness: Freshness::from_str(&freshness_str)?,
+            source_system: SourceSystem::from_str(&source_system_str)?,
+            actor_harness: non_empty_opt(created_by),
+            orchestrator,
+            session_id,
+            worktree_branch,
+            worktree_head_sha,
+            anchors,
+            evidence_refs,
+            supersedes_id,
+            superseded_by_id,
+            confirmed_sessions,
+            ttl_seconds: ttl_seconds_i64.and_then(|v| u64::try_from(v).ok()),
+            created_at: valid_from,
+            updated_at: ingested_at,
+            verified_at,
+            expires_at: valid_to,
+            source_file: non_empty_opt(md_rel_path),
+            content_blake3: non_empty_opt(entry_blake3),
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn get_descendants_with_conn(conn: &Connection, start_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE descendants(id) AS (
+             SELECT CASE
+                        WHEN relation = 'grounds' AND from_id = ?1 THEN to_id
+                        WHEN relation = 'derived_from' AND to_id = ?1 THEN from_id
+                    END
+             FROM lineage_edges
+             WHERE (relation = 'grounds' AND from_id = ?1)
+                OR (relation = 'derived_from' AND to_id = ?1)
+             UNION
+             SELECT CASE
+                        WHEN e.relation = 'grounds' AND e.from_id = d.id THEN e.to_id
+                        WHEN e.relation = 'derived_from' AND e.to_id = d.id THEN e.from_id
+                    END
+             FROM lineage_edges e
+             JOIN descendants d
+               ON (e.relation = 'grounds' AND e.from_id = d.id)
+               OR (e.relation = 'derived_from' AND e.to_id = d.id)
+         )
+         SELECT id FROM descendants
+         WHERE id IS NOT NULL AND id != ?1
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([start_id], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn append_audit_in_tx(
+    tx: &Transaction<'_>,
+    timestamp_utc: &str,
+    event_type: &str,
+    harness: &str,
+    payload: &serde_json::Value,
+) -> Result<AuditLedgerEntry> {
+    let canonical_payload = canonicalize_json(payload);
+    let payload_json = serde_json::to_string(&canonical_payload)?;
+    let payload_sha256 = sha256_hex(payload_json.as_bytes());
+
+    let (seq, prev_hash) = match tx
+        .query_row(
+            "SELECT seq, entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        Some((last_seq, last_hash)) => (last_seq.saturating_add(1), last_hash),
+        None => (1, GENESIS_PREV_HASH.to_string()),
+    };
+
+    let entry_hash = compute_audit_entry_hash(
+        seq,
+        timestamp_utc,
+        event_type,
+        harness,
+        &prev_hash,
+        &payload_json,
+    );
+
+    let target_id = payload
+        .get("target_id")
+        .or_else(|| payload.get("id"))
+        .or_else(|| payload.get("ref_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let orchestrator = payload
+        .get("orchestrator")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    let session_id = payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+
+    tx.execute(
+        "INSERT INTO audit_ledger (
+             seq, timestamp_utc, event_type, harness, payload_json, prev_hash,
+             entry_hash, target_id, orchestrator, session_id, payload_sha256
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        rusqlite::params![
+            seq,
+            timestamp_utc,
+            event_type,
+            harness,
+            payload_json,
+            prev_hash,
+            entry_hash,
+            target_id,
+            orchestrator,
+            session_id,
+            payload_sha256,
+        ],
+    )?;
+
+    Ok(AuditLedgerEntry {
+        seq,
+        action: event_type.to_string(),
+        target_id,
+        actor_harness: non_empty_opt(harness.to_string()),
+        orchestrator,
+        session_id,
+        payload_sha256,
+        prev_hash,
+        entry_hash,
+        created_at: timestamp_utc.to_string(),
+    })
+}
+
+fn append_recall_filters(sql: &mut String, params: &mut Vec<SqlValue>, query: &RecallQuery) {
+    match (query.scope, query.project_id.as_deref()) {
+        (Some(Scope::Global), _) => {
+            sql.push_str(" AND m.scope = 'global'");
+        }
+        (Some(Scope::Project), Some(pid)) => {
+            sql.push_str(" AND m.scope = 'project' AND m.project_id = ?");
+            params.push(SqlValue::Text(pid.to_string()));
+        }
+        (Some(Scope::Project), None) => {
+            sql.push_str(" AND m.scope = 'project'");
+        }
+        (None, Some(pid)) => {
+            sql.push_str(" AND (m.scope = 'global' OR (m.scope = 'project' AND m.project_id = ?))");
+            params.push(SqlValue::Text(pid.to_string()));
+        }
+        (None, None) => {}
+    }
+
+    if !query.lanes.is_empty() {
+        sql.push_str(" AND m.lane IN (");
+        for (idx, lane) in query.lanes.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('?');
+            params.push(SqlValue::Text(lane.as_str().to_string()));
+        }
+        sql.push(')');
+    }
+
+    if !query.include_history {
+        sql.push_str(
+            " AND m.status = 'active' AND m.freshness != 'expired' \
+              AND (m.valid_to IS NULL OR m.valid_to > strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+        );
+    }
+
+    if !query.include_stale {
+        sql.push_str(" AND m.freshness != 'stale'");
+    }
+
+    if let Some(since) = &query.since {
+        sql.push_str(" AND m.valid_from >= ?");
+        params.push(SqlValue::Text(since.clone()));
+    }
+
+    if let Some(until) = &query.until {
+        sql.push_str(" AND m.valid_from <= ?");
+        params.push(SqlValue::Text(until.clone()));
+    }
+}
+
+fn effective_freshness_for_ttl(entry: &MemoryEntry, now_ms: i64) -> (Freshness, Option<String>) {
+    if entry.freshness == Freshness::Expired {
+        return (Freshness::Expired, None);
+    }
+    if let Some(ref expires_str) = entry.expires_at
+        && let Some(exp_ms) = parse_rfc3339_utc_ms(expires_str)
+        && exp_ms <= now_ms
+    {
+        return (
+            Freshness::Expired,
+            Some(format!("EXPIRED at {expires_str}")),
+        );
+    }
+    (entry.freshness, None)
+}
+
+/// Extracts FTS5-safe tokens compatible with `porter unicode61 tokenchars '-_./:'`.
+///
+/// Strips non-token punctuation (`"`, `+`, `*`, `(`, `)`, `^`, etc.) and drops
+/// purely non-alphanumeric separator runs so arbitrary user/code inputs never
+/// cause an FTS5 syntax error.
+fn extract_fts_tokens(raw: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current = String::new();
+
+    let flush = |buf: &mut String, out: &mut Vec<String>, seen_set: &mut HashSet<String>| {
+        let trimmed = buf.trim_end_matches(['.', ':']);
+        if !trimmed.is_empty()
+            && trimmed.chars().any(char::is_alphanumeric)
+            && out.len() < MAX_FTS_TOKENS
+        {
+            let lowered = trimmed.to_ascii_lowercase();
+            if seen_set.insert(lowered) {
+                out.push(trimmed.to_string());
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':') {
+            current.push(ch);
+        } else if !current.is_empty() {
+            flush(&mut current, &mut tokens, &mut seen);
+        }
+    }
+    if !current.is_empty() {
+        flush(&mut current, &mut tokens, &mut seen);
+    }
+
+    tokens
+}
+
+/// Quotes every token for FTS5 phrase matching with prefix expansion so
+/// symbols (`cargo-deny`, `src/auth.rs`, `SD-01`, `foo::bar`) and reserved
+/// keywords (`AND`, `OR`, `NOT`, `NEAR`) never trigger FTS5 syntax errors.
+fn format_fts_expr(tokens: &[String], joiner: &str) -> String {
+    let mut expr = String::new();
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx > 0 {
+            expr.push_str(joiner);
+        }
+        let escaped = token.replace('"', "\"\"");
+        expr.push('"');
+        expr.push_str(&escaped);
+        expr.push_str("\"*");
+    }
+    expr
+}
+
+fn compute_recall_score(
+    base_bm25: f64,
+    entry: &MemoryEntry,
+    effective_freshness: Freshness,
+    usefulness_hits: u64,
+    active_project_id: Option<&str>,
+) -> f64 {
+    let lane_freshness_weight = match (entry.lane, entry.trust_tier, effective_freshness) {
+        (Lane::B, _, Freshness::Fresh) => 1.25,
+        (Lane::B, _, Freshness::Stale) => 0.90,
+        (Lane::B, _, Freshness::Expired) => 0.50,
+        (Lane::A, _, Freshness::Fresh) => 1.15,
+        (Lane::A, _, Freshness::Stale) => 0.65,
+        (Lane::A, _, Freshness::Expired) => 0.35,
+        (Lane::C, TrustTier::AgentConfirmed, Freshness::Fresh) => 1.10,
+        (Lane::C, TrustTier::AgentConfirmed, Freshness::Stale) => 0.75,
+        (Lane::C, TrustTier::AgentConfirmed, Freshness::Expired) => 0.40,
+        (Lane::C, _, Freshness::Fresh) => 0.80,
+        (Lane::C, _, Freshness::Stale) => 0.55,
+        (Lane::C, _, Freshness::Expired) => 0.30,
+    };
+
+    let status_weight = match entry.status {
+        EntryStatus::Active => 1.0,
+        EntryStatus::Superseded | EntryStatus::Invalidated => 0.45,
+    };
+
+    let scope_weight = match (active_project_id, entry.scope, entry.project_id.as_deref()) {
+        (Some(active_pid), Scope::Project, Some(entry_pid)) if active_pid == entry_pid => 1.15,
+        _ => 1.0,
+    };
+
+    let capped_hits = u32::try_from(usefulness_hits.min(20)).unwrap_or(20);
+    let usefulness_weight = 1.0 + 0.05 * f64::from(capped_hits).ln_1p();
+
+    base_bm25 * lane_freshness_weight * status_weight * scope_weight * usefulness_weight
+}
+
+fn sort_and_truncate_hits(hits: &mut Vec<RecallHit>, limit: usize) {
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+    hits.truncate(limit);
+}
+
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.as_str(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Computes the canonical tamper-evident SHA-256 digest for an `audit_ledger` row.
+///
+/// Uses unambiguous length-prefixed framing over all immutable ledger fields:
+/// `memolatch:audit:v1\0` followed by `<byte_len>:<utf8_bytes>\n` for each of
+/// `seq`, `timestamp_utc`, `event_type`, `harness`, `prev_hash`, and `payload_json`.
+pub fn compute_audit_entry_hash(
+    seq: i64,
+    timestamp_utc: &str,
+    event_type: &str,
+    harness: &str,
+    prev_hash: &str,
+    payload_json: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"memolatch:audit:v1\0");
+    let seq_str = seq.to_string();
+    for field in [
+        seq_str.as_str(),
+        timestamp_utc,
+        event_type,
+        harness,
+        prev_hash,
+        payload_json,
+    ] {
+        let len_str = field.len().to_string();
+        hasher.update(len_str.as_bytes());
+        hasher.update(b":");
+        hasher.update(field.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn non_empty_opt(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Minimal pure-Rust RFC-3339 UTC (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) to epoch ms
+/// parser using Howard Hinnant's civil-from-days formula (avoids depending on
+/// sibling Wave-2B modules).
+fn parse_rfc3339_utc_ms(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+    {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: i64 = input.get(11..13)?.parse().ok()?;
+    let minute: i64 = input.get(14..16)?.parse().ok()?;
+    let second: i64 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let adj_year = if month <= 2 { year - 1 } else { year };
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year - era * 400;
+    let month_i64 = i64::from(month);
+    let day_i64 = i64::from(day);
+    let doy = (153 * (month_i64 + if month_i64 > 2 { -3 } else { 9 }) + 2) / 5 + day_i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(secs * 1_000)
+}
