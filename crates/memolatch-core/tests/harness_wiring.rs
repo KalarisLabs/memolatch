@@ -1780,3 +1780,105 @@ fn format_hook_command_for_os_rejects_invalid_events_and_shell_injection() {
         assert!(format_hook_command_for_os(&clean_win, event, HarnessId::Codex, true).is_ok());
     }
 }
+
+#[test]
+fn t3_provider_dir_inside_explicit_non_default_vault_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let custom_vault = home.join("custom-vault");
+    let inside_vault_claude = custom_vault.join("claude-inside-vault");
+    let inside_vault_codex = custom_vault.join("codex-inside-vault");
+    fs::create_dir_all(&inside_vault_claude).unwrap();
+    fs::create_dir_all(&inside_vault_codex).unwrap();
+    fs::create_dir_all(home.join(".t3")).unwrap();
+
+    fs::write(
+        home.join(".t3/settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "providers": {
+                "claude": { "claudeConfigDir": inside_vault_claude.to_string_lossy() },
+                "codex": { "codexHome": inside_vault_codex.to_string_lossy() }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // `memolatch_vault` is NOT set in env (simulating explicit `--vault <custom_vault>`).
+    let env = OsEnv::for_test(home);
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+
+    let adopted = auto_adopt_new_harnesses(&env, &custom_vault, &bin).unwrap();
+    assert!(!adopted.contains(&HarnessId::ClaudeCode));
+    assert!(!adopted.contains(&HarnessId::Codex));
+    assert!(!inside_vault_claude.join("settings.json").exists());
+    assert!(!inside_vault_claude.join("CLAUDE.md").exists());
+    assert!(!inside_vault_codex.join("hooks.json").exists());
+
+    // Explicit connect_harnesses with non-default vault_root must also refuse writing inside it.
+    connect_harnesses(
+        &env,
+        &custom_vault,
+        &bin,
+        &[HarnessId::ClaudeCode, HarnessId::Codex],
+    )
+    .unwrap();
+    assert!(!inside_vault_claude.join("settings.json").exists());
+    assert!(!inside_vault_claude.join("CLAUDE.md").exists());
+    assert!(!inside_vault_codex.join("hooks.json").exists());
+    assert!(!inside_vault_codex.join("config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn nonexistent_candidate_under_symlinked_allowed_base_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    let outside = tmp.path().join("outside");
+    let symlinked_xdg = tmp.path().join("xdg-link");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(home.join(".t3")).unwrap();
+
+    // Symlink BOTH an external XDG base (`xdg-link -> outside`) AND `~/.config -> outside`.
+    symlink(&outside, &symlinked_xdg).unwrap();
+    symlink(&outside, home.join(".config")).unwrap();
+
+    let nonexistent_claude = symlinked_xdg.join("nonexistent-claude");
+    let nonexistent_codex = home.join(".config/nonexistent-codex");
+    assert!(!nonexistent_claude.exists());
+    assert!(!nonexistent_codex.exists());
+
+    fs::write(
+        home.join(".t3/settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "providers": {
+                "claude": { "claudeConfigDir": nonexistent_claude.to_string_lossy() },
+                "codex": { "codexHome": nonexistent_codex.to_string_lossy() }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut env = OsEnv::for_test(home);
+    env.xdg_config_home = symlinked_xdg;
+
+    assert!(
+        !env.claude_config_dirs().contains(&nonexistent_claude),
+        "nonexistent candidate under symlinked XDG base must be rejected"
+    );
+    assert!(
+        !env.codex_homes().contains(&nonexistent_codex),
+        "nonexistent candidate under symlinked ~/.config must be rejected"
+    );
+
+    // auto_adopt must also ignore a custom env override pointing at a nonexistent dir under symlinked base
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+    env.claude_config_dir = Some(nonexistent_claude);
+    let _ = auto_adopt_new_harnesses(&env, &vault, &bin).unwrap();
+    assert!(!outside.join("nonexistent-claude").exists());
+}

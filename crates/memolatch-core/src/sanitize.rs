@@ -3170,8 +3170,38 @@ fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> 
 enum ShadowTransform {
     RawWs,
     Nfkc,
+    NfkcCollapsedWs,
     DiacriticFolded,
+    DiacriticCollapsedWs,
     CollapsedWs,
+}
+
+#[inline]
+fn push_collapsed_char(
+    mapped: char,
+    orig_start: usize,
+    orig_end: usize,
+    in_ws: &mut bool,
+    out: &mut String,
+    origins: &mut Vec<(usize, usize)>,
+    dst_buf: &mut [u8; 4],
+) {
+    if mapped.is_whitespace() {
+        if !*in_ws {
+            out.push(' ');
+            origins.push((orig_start, orig_end));
+            *in_ws = true;
+        } else if let Some(last) = origins.last_mut() {
+            last.1 = orig_end;
+        }
+    } else {
+        *in_ws = false;
+        let encoded = mapped.encode_utf8(dst_buf);
+        out.push_str(encoded);
+        for _ in 0..encoded.len() {
+            origins.push((orig_start, orig_end));
+        }
+    }
 }
 
 /// Recomputes a shadow view while recording, for each UTF-8 byte of the shadow
@@ -3208,6 +3238,20 @@ fn build_shadow_with_origins(
                     }
                 }
             }
+            ShadowTransform::NfkcCollapsedWs => {
+                let s = ch.encode_utf8(&mut src_buf);
+                for mapped in s.nfkc() {
+                    push_collapsed_char(
+                        mapped,
+                        orig_start,
+                        orig_end,
+                        &mut in_ws,
+                        &mut out,
+                        &mut origins,
+                        &mut dst_buf,
+                    );
+                }
+            }
             ShadowTransform::DiacriticFolded => {
                 let s = ch.encode_utf8(&mut src_buf);
                 for mapped in s
@@ -3222,23 +3266,30 @@ fn build_shadow_with_origins(
                     }
                 }
             }
-            ShadowTransform::CollapsedWs => {
-                if ch.is_whitespace() {
-                    if !in_ws {
-                        out.push(' ');
-                        origins.push((orig_start, orig_end));
-                        in_ws = true;
-                    } else if let Some(last) = origins.last_mut() {
-                        last.1 = orig_end;
-                    }
-                } else {
-                    in_ws = false;
-                    let encoded = ch.encode_utf8(&mut dst_buf);
-                    out.push_str(encoded);
-                    for _ in 0..encoded.len() {
-                        origins.push((orig_start, orig_end));
-                    }
+            ShadowTransform::DiacriticCollapsedWs => {
+                let s = ch.encode_utf8(&mut src_buf);
+                for mapped in s.nfkd().filter(|&c| !is_combining_mark(c)) {
+                    push_collapsed_char(
+                        mapped,
+                        orig_start,
+                        orig_end,
+                        &mut in_ws,
+                        &mut out,
+                        &mut origins,
+                        &mut dst_buf,
+                    );
                 }
+            }
+            ShadowTransform::CollapsedWs => {
+                push_collapsed_char(
+                    ch,
+                    orig_start,
+                    orig_end,
+                    &mut in_ws,
+                    &mut out,
+                    &mut origins,
+                    &mut dst_buf,
+                );
             }
         }
     }
@@ -3271,8 +3322,10 @@ fn map_shadow_spans_to_orig(
                 max_end = e;
             }
         }
-        if matches!(transform, ShadowTransform::DiacriticFolded)
-            && let Some(tail) = orig.get(max_end..)
+        if matches!(
+            transform,
+            ShadowTransform::DiacriticFolded | ShadowTransform::DiacriticCollapsedWs
+        ) && let Some(tail) = orig.get(max_end..)
         {
             for ch in tail.chars() {
                 if is_combining_mark(ch) {
@@ -3315,7 +3368,9 @@ fn block_and_scrub_obfuscated_secrets(
     let transforms = [
         ShadowTransform::RawWs,
         ShadowTransform::Nfkc,
+        ShadowTransform::NfkcCollapsedWs,
         ShadowTransform::DiacriticFolded,
+        ShadowTransform::DiacriticCollapsedWs,
         ShadowTransform::CollapsedWs,
     ];
 

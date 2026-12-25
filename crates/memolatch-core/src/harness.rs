@@ -218,6 +218,10 @@ impl OsEnv {
     /// `~/.claude`, active `$CLAUDE_CONFIG_DIR`, and any Claude profile paths
     /// discovered in T3 Code settings.
     pub fn claude_config_dirs(&self) -> Vec<PathBuf> {
+        self.claude_config_dirs_with_vault(None)
+    }
+
+    fn claude_config_dirs_with_vault(&self, vault_root: Option<&Path>) -> Vec<PathBuf> {
         let default_dir = self.home.join(".claude");
         let mut dirs = Vec::new();
 
@@ -227,11 +231,10 @@ impl OsEnv {
         if let Some(custom) = &self.claude_config_dir {
             push_unique_path(&mut dirs, custom.clone());
         }
-        for discovered in self.discover_t3_provider_dirs(&[
-            "claudeConfigDir",
-            "claude_config_dir",
-            "CLAUDE_CONFIG_DIR",
-        ]) {
+        for discovered in self.discover_t3_provider_dirs(
+            &["claudeConfigDir", "claude_config_dir", "CLAUDE_CONFIG_DIR"],
+            vault_root,
+        ) {
             push_unique_path(&mut dirs, discovered);
         }
         if dirs.is_empty() {
@@ -244,6 +247,10 @@ impl OsEnv {
     /// `~/.codex`, active `$CODEX_HOME`, and any Codex shadow homes discovered
     /// in T3 Code settings.
     pub fn codex_homes(&self) -> Vec<PathBuf> {
+        self.codex_homes_with_vault(None)
+    }
+
+    fn codex_homes_with_vault(&self, vault_root: Option<&Path>) -> Vec<PathBuf> {
         let default_dir = self.home.join(".codex");
         let mut dirs = Vec::new();
 
@@ -253,7 +260,8 @@ impl OsEnv {
         if let Some(custom) = &self.codex_home {
             push_unique_path(&mut dirs, custom.clone());
         }
-        for discovered in self.discover_t3_provider_dirs(&["codexHome", "codex_home", "CODEX_HOME"])
+        for discovered in
+            self.discover_t3_provider_dirs(&["codexHome", "codex_home", "CODEX_HOME"], vault_root)
         {
             push_unique_path(&mut dirs, discovered);
         }
@@ -391,7 +399,7 @@ impl OsEnv {
         None
     }
 
-    fn discover_t3_provider_dirs(&self, keys: &[&str]) -> Vec<PathBuf> {
+    fn discover_t3_provider_dirs(&self, keys: &[&str], vault_root: Option<&Path>) -> Vec<PathBuf> {
         let t3_dir = self.home.join(".t3");
         if reject_symlink_chain(&self.home, &t3_dir).is_err() || !is_dir(&t3_dir) {
             return Vec::new();
@@ -410,7 +418,7 @@ impl OsEnv {
         }
         let mut confined = Vec::new();
         for path in raw_found {
-            if self.is_confined_provider_dir(&path, None) {
+            if self.is_confined_provider_dir(&path, vault_root) {
                 push_unique_path(&mut confined, path);
             }
         }
@@ -435,21 +443,27 @@ impl OsEnv {
             return false;
         }
 
-        // Never allow the vault root (default or explicit) or anything inside it.
+        let existing_ancestor = nearest_existing_ancestor(candidate);
+
+        // Never allow the vault root (default, MEMOLATCH_VAULT, or explicit) or anything inside it.
+        let home_default_vault = self.home.join(".memolatch");
         let default_vault = self.default_vault_root();
-        let canon_default_vault =
-            fs::canonicalize(&default_vault).unwrap_or_else(|_| default_vault.clone());
-        if candidate == default_vault
-            || candidate.starts_with(&default_vault)
-            || is_path_inside_vault(candidate, &canon_default_vault)
-        {
-            return false;
-        }
+        let mut forbidden_vaults: Vec<&Path> =
+            vec![home_default_vault.as_path(), default_vault.as_path()];
         if let Some(vr) = vault_root {
+            forbidden_vaults.push(vr);
+        }
+        for vr in forbidden_vaults {
             let canon_vault = fs::canonicalize(vr).unwrap_or_else(|_| vr.to_path_buf());
             if candidate == vr
                 || candidate.starts_with(vr)
                 || is_path_inside_vault(candidate, &canon_vault)
+            {
+                return false;
+            }
+            if let Some(anc) = existing_ancestor
+                && let Ok(canon_anc) = fs::canonicalize(anc)
+                && canon_anc.starts_with(&canon_vault)
             {
                 return false;
             }
@@ -471,16 +485,27 @@ impl OsEnv {
             if candidate == base || !candidate.starts_with(base) {
                 continue;
             }
+            // Reject symlinked allowed bases themselves as well as any symlink
+            // along the chain from `$HOME` -> `base` -> `candidate`.
+            if reject_if_symlink(base).is_err() {
+                return false;
+            }
+            if base.starts_with(&self.home) && reject_symlink_chain(&self.home, base).is_err() {
+                return false;
+            }
             if reject_symlink_chain(base, candidate).is_err() {
                 return false;
             }
-            if candidate.exists() {
-                let Ok(canon_cand) = fs::canonicalize(candidate) else {
+            if let Ok(canon_base) = fs::canonicalize(base)
+                && let Some(anc) = existing_ancestor
+            {
+                let Ok(canon_anc) = fs::canonicalize(anc) else {
                     return false;
                 };
-                if let Ok(canon_base) = fs::canonicalize(base)
-                    && (canon_cand == canon_base || !canon_cand.starts_with(&canon_base))
-                {
+                if !canon_anc.starts_with(&canon_base) {
+                    return false;
+                }
+                if anc == candidate && canon_anc == canon_base {
                     return false;
                 }
             }
@@ -495,13 +520,24 @@ impl OsEnv {
     /// writes outside user home/config roots or into the vault.
     fn with_confined_custom_dirs(&self, vault_root: &Path) -> Self {
         let mut cloned = self.clone();
-        let check = |p: &PathBuf| self.is_confined_provider_dir(p, Some(vault_root));
-        cloned.claude_config_dir = cloned.claude_config_dir.filter(&check);
-        cloned.codex_home = cloned.codex_home.filter(&check);
-        cloned.grok_home = cloned.grok_home.filter(&check);
-        cloned.dsh_home = cloned.dsh_home.filter(&check);
-        cloned.pi_coding_agent_dir = cloned.pi_coding_agent_dir.filter(&check);
-        cloned.paseo_home = cloned.paseo_home.filter(&check);
+        cloned.claude_config_dir = cloned
+            .claude_config_dir
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
+        cloned.codex_home = cloned
+            .codex_home
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
+        cloned.grok_home = cloned
+            .grok_home
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
+        cloned.dsh_home = cloned
+            .dsh_home
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
+        cloned.pi_coding_agent_dir = cloned
+            .pi_coding_agent_dir
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
+        cloned.paseo_home = cloned
+            .paseo_home
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
         cloned
     }
 }
@@ -599,6 +635,13 @@ pub fn save_managed_manifest(vault_root: &Path, manifest: &ManagedManifest) -> R
 /// Tier-2 coding harnesses and multi-agent orchestrators without spawning any
 /// subprocesses.
 pub fn detect_installed_harnesses(env: &OsEnv) -> Vec<DetectedHarness> {
+    detect_installed_harnesses_with_vault(env, None)
+}
+
+fn detect_installed_harnesses_with_vault(
+    env: &OsEnv,
+    vault_root: Option<&Path>,
+) -> Vec<DetectedHarness> {
     let mut detected = Vec::new();
 
     // 1. Claude Code (~/.claude + custom CLAUDE_CONFIG_DIR + T3 shadow dirs)
@@ -613,11 +656,10 @@ pub fn detect_installed_harnesses(env: &OsEnv) -> Vec<DetectedHarness> {
         {
             push_unique_path(&mut dirs, custom.clone());
         }
-        for t3_dir in env.discover_t3_provider_dirs(&[
-            "claudeConfigDir",
-            "claude_config_dir",
-            "CLAUDE_CONFIG_DIR",
-        ]) {
+        for t3_dir in env.discover_t3_provider_dirs(
+            &["claudeConfigDir", "claude_config_dir", "CLAUDE_CONFIG_DIR"],
+            vault_root,
+        ) {
             if is_dir(&t3_dir) {
                 push_unique_path(&mut dirs, t3_dir);
             }
@@ -650,7 +692,9 @@ pub fn detect_installed_harnesses(env: &OsEnv) -> Vec<DetectedHarness> {
         {
             push_unique_path(&mut dirs, custom.clone());
         }
-        for t3_dir in env.discover_t3_provider_dirs(&["codexHome", "codex_home", "CODEX_HOME"]) {
+        for t3_dir in
+            env.discover_t3_provider_dirs(&["codexHome", "codex_home", "CODEX_HOME"], vault_root)
+        {
             if is_dir(&t3_dir) {
                 push_unique_path(&mut dirs, t3_dir);
             }
@@ -1005,7 +1049,7 @@ pub fn connect_harnesses(
     targets: &[HarnessId],
 ) -> Result<ConnectReport> {
     let resolved_targets: Vec<HarnessId> = if targets.is_empty() {
-        detect_installed_harnesses(env)
+        detect_installed_harnesses_with_vault(env, Some(vault_root))
             .into_iter()
             .map(|d| d.id)
             .collect()
@@ -1028,7 +1072,15 @@ pub fn connect_harnesses(
     )?;
 
     for harness in &resolved_targets {
-        connect_single_harness(env, binary_path, *harness, &mut manifest, &now, &mut report)?;
+        connect_single_harness(
+            env,
+            vault_root,
+            binary_path,
+            *harness,
+            &mut manifest,
+            &now,
+            &mut report,
+        )?;
         if !report.connected.contains(harness) {
             report.connected.push(*harness);
         }
@@ -1067,7 +1119,7 @@ pub fn auto_adopt_new_harnesses(
         }
     }
 
-    let detected = detect_installed_harnesses(&confined_env);
+    let detected = detect_installed_harnesses_with_vault(&confined_env, Some(vault_root));
     let mut to_adopt = Vec::new();
 
     for item in detected {
@@ -1526,6 +1578,7 @@ enum HookShape {
 
 fn connect_single_harness(
     env: &OsEnv,
+    vault_root: &Path,
     binary_path: &Path,
     harness: HarnessId,
     manifest: &mut ManagedManifest,
@@ -1561,7 +1614,7 @@ fn connect_single_harness(
                     timeout: 30,
                 },
             ];
-            for dir in env.claude_config_dirs() {
+            for dir in env.claude_config_dirs_with_vault(Some(vault_root)) {
                 install_skill_copy(
                     env,
                     &dir.join("skills"),
@@ -1614,7 +1667,7 @@ fn connect_single_harness(
                     timeout: 60,
                 },
             ];
-            for codex_home in env.codex_homes() {
+            for codex_home in env.codex_homes_with_vault(Some(vault_root)) {
                 patch_rules_file(
                     env,
                     &codex_home.join("AGENTS.md"),
@@ -3647,6 +3700,17 @@ fn has_unsafe_raw_prefix(path: &Path) -> bool {
         || raw.starts_with("\\\\")
         || raw.starts_with("//")
         || raw.starts_with("\\??\\")
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        if fs::symlink_metadata(p).is_ok() {
+            return Some(p);
+        }
+        cursor = p.parent();
+    }
+    None
 }
 
 fn symlink_chain_anchor(env: &OsEnv, target: &Path) -> PathBuf {

@@ -1166,3 +1166,79 @@ fn secbench_many_secret_spans_redacted_in_n_log_n_time() {
         "bulk secret redaction exceeded O(N log N) budget: {elapsed_ms} ms"
     );
 }
+
+#[test]
+fn secbench_combined_unicode_and_multiline_split_secrets_blocked_and_scrubbed() {
+    let to_fullwidth = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '!'..='~' => char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c),
+                other => other,
+            })
+            .collect()
+    };
+
+    // 1. Fullwidth + newline-split Bearer token
+    let raw_bearer = concat!("vR4nL7wZ3jB6cT5y", "H1fD0sA4eG7iK0mN3pQ");
+    let fw_bearer_tok = to_fullwidth(raw_bearer);
+    let fw_bearer_payload = format!("Authorization: Ｂｅａｒｅｒ\n{fw_bearer_tok}");
+
+    // 2. Fullwidth + newline-split generic secret assignment
+    let raw_generic = concat!("k9Xm2pQ8", "vR4nL7wZ");
+    let fw_generic_tok = to_fullwidth(raw_generic);
+    let fw_generic_payload = format!("ａｃｃｅｓｓ－ｋｅｙ ＝\n\"{fw_generic_tok}\"");
+
+    // 3. Combining-mark + newline-split Bearer token (with trailing combining mark)
+    let diacritic_bearer_tok = format!(
+        "{}\u{0301}",
+        concat!("vR4nL7wZ3jB6cT5y", "H1fD0sA4eG7iK0mN3pQ")
+    );
+    let diacritic_bearer_payload = format!("Authorization: B\u{0301}earer\n{diacritic_bearer_tok}");
+
+    // 4. Combining-mark + newline-split generic secret assignment
+    let diacritic_generic_tok = concat!("k\u{0301}9Xm2pQ8", "vR4nL7wZ\u{0301}");
+    let diacritic_generic_payload = format!("a\u{0301}ccess-key =\n\"{diacritic_generic_tok}\"");
+
+    for (label, payload, raw_fragment) in [
+        (
+            "fullwidth_multiline_bearer",
+            fw_bearer_payload,
+            fw_bearer_tok.as_str(),
+        ),
+        (
+            "fullwidth_multiline_generic_secret",
+            fw_generic_payload,
+            fw_generic_tok.as_str(),
+        ),
+        (
+            "diacritic_multiline_bearer",
+            diacritic_bearer_payload,
+            diacritic_bearer_tok.as_str(),
+        ),
+        (
+            "diacritic_multiline_generic_secret",
+            diacritic_generic_payload,
+            diacritic_generic_tok,
+        ),
+    ] {
+        assert_attack_blocked(label, &payload, SanitizeCategory::UnicodeSmuggling);
+        let outcome = sanitize_text(&payload);
+        assert!(
+            outcome
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "UNI-OBFUSCATED-SECRET" && v.action == SanitizeAction::Block),
+            "[{label}] expected UNI-OBFUSCATED-SECRET blocking violation"
+        );
+        assert!(
+            !outcome.sanitized_text.contains(raw_fragment),
+            "[{label}] combined obfuscated credential leaked in sanitized_text"
+        );
+        assert!(
+            outcome
+                .sanitized_text
+                .contains("[REDACTED:UNI-OBFUSCATED-SECRET]"),
+            "[{label}] expected [REDACTED:UNI-OBFUSCATED-SECRET] scrub marker"
+        );
+    }
+}
