@@ -1255,3 +1255,114 @@ fn post_tool_dedup_uses_5s_bucket_without_tool_use_id_and_exact_with_id() {
     assert!(second.suppressed);
     assert!(second.recorded_ref_id.is_none());
 }
+
+#[test]
+fn stop_transcript_path_rejects_credential_config_files_and_unc_paths() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    for rel in [
+        ".codex/sessions",
+        ".claude/projects",
+        ".gemini",
+        ".grok",
+        ".copilot",
+    ] {
+        fs::create_dir_all(home.join(rel)).unwrap();
+    }
+    fs::create_dir_all(&repo).unwrap();
+    init_fake_git_repo(&repo);
+
+    let vault = init_seeded_vault(&home.join(".memolatch"), &repo);
+    let env = OsEnv::for_test(home.clone());
+
+    let denied_files = [
+        home.join(".codex/auth.json"),
+        home.join(".claude/.credentials.json"),
+        home.join(".gemini/oauth_creds.json"),
+        home.join(".grok/config.toml"),
+        home.join(".copilot/hosts.json"),
+        home.join(".claude/settings.json"),
+        home.join(".claude/mcp.json"),
+        home.join(".claude/secret_notes.json"),
+        home.join(".claude/api_token.txt"),
+        home.join(".claude/.env"),
+        home.join(".claude/client.pem"),
+        home.join(".claude/private.key"),
+    ];
+    for file in &denied_files {
+        fs::write(file, "{\"sensitive\":\"MUST_NEVER_ENTER_INBOX\"}\n").unwrap();
+    }
+
+    let mut rejected_candidates: Vec<String> = denied_files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    rejected_candidates.push(r"\\attacker\share\t.jsonl".to_owned());
+    rejected_candidates.push("//attacker/share/t.jsonl".to_owned());
+
+    for (idx, candidate) in rejected_candidates.iter().enumerate() {
+        let out = handle_hook(
+            &vault,
+            &env,
+            HookEvent::Stop,
+            HarnessId::ClaudeCode,
+            &json!({
+                "session_id": format!("cred-reject-{idx}"),
+                "cwd": repo.to_string_lossy(),
+                "transcript_path": candidate
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.recorded_ref_id.is_none(),
+            "denied transcript_path '{candidate}' must NEVER be ingested into inbox/"
+        );
+    }
+
+    // UNC paths in `cwd` must also be rejected cleanly without erroring or probing SMB.
+    for (idx, unc_cwd) in [r"\\attacker\share\repo", "//attacker/share/repo"]
+        .into_iter()
+        .enumerate()
+    {
+        let out = handle_hook(
+            &vault,
+            &env,
+            HookEvent::SessionStart,
+            HarnessId::ClaudeCode,
+            &json!({
+                "session_id": format!("unc-cwd-{idx}"),
+                "cwd": unc_cwd
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap();
+        assert!(!out.suppressed);
+        assert!(out.additional_context.is_some());
+    }
+
+    // Legitimate transcript files with allowed extensions inside harness roots still work.
+    let valid_codex = home.join(".codex/sessions/turn-2.jsonl");
+    fs::write(&valid_codex, "Codex verified blue-team transcript guard.\n").unwrap();
+    let ok = handle_hook(
+        &vault,
+        &env,
+        HookEvent::Stop,
+        HarnessId::Codex,
+        &json!({
+            "session_id": "valid-codex-transcript",
+            "cwd": repo.to_string_lossy(),
+            "transcript_path": valid_codex.to_string_lossy()
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let (_, body) = vault
+        .read_ref(ok.recorded_ref_id.as_deref().unwrap())
+        .unwrap();
+    assert!(body.contains("Codex verified blue-team transcript guard."));
+}

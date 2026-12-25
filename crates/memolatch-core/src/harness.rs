@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
@@ -393,22 +393,116 @@ impl OsEnv {
 
     fn discover_t3_provider_dirs(&self, keys: &[&str]) -> Vec<PathBuf> {
         let t3_dir = self.home.join(".t3");
-        if !is_dir(&t3_dir) {
+        if reject_symlink_chain(&self.home, &t3_dir).is_err() || !is_dir(&t3_dir) {
             return Vec::new();
         }
-        let mut found = Vec::new();
+        let mut raw_found = Vec::new();
         for filename in ["settings.json", "config.json"] {
             let candidate = t3_dir.join(filename);
-            if !is_file(&candidate) {
+            if reject_symlink_chain(&self.home, &candidate).is_err() || !is_file(&candidate) {
                 continue;
             }
             if let Ok(raw) = read_bounded_utf8(&candidate, MAX_T3_CONFIG_BYTES)
                 && let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw)
             {
-                collect_json_path_values(&parsed, keys, 0, &mut found);
+                collect_json_path_values(&parsed, keys, 0, &mut raw_found);
             }
         }
-        found
+        let mut confined = Vec::new();
+        for path in raw_found {
+            if self.is_confined_provider_dir(&path, None) {
+                push_unique_path(&mut confined, path);
+            }
+        }
+        confined
+    }
+
+    /// Returns `true` only if `candidate` is an absolute, symlink-free
+    /// subdirectory strictly underneath `$HOME`, `$XDG_CONFIG_HOME`, `%APPDATA%`,
+    /// or `%LOCALAPPDATA%` — never a root (`/`), never `$HOME` itself, never a
+    /// Windows UNC/device path, and never equal to or inside the vault root.
+    fn is_confined_provider_dir(&self, candidate: &Path, vault_root: Option<&Path>) -> bool {
+        if has_unsafe_raw_prefix(candidate) {
+            return false;
+        }
+        if !candidate.is_absolute() || candidate.parent().is_none() {
+            return false;
+        }
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+
+        // Never allow the vault root (default or explicit) or anything inside it.
+        let default_vault = self.default_vault_root();
+        let canon_default_vault =
+            fs::canonicalize(&default_vault).unwrap_or_else(|_| default_vault.clone());
+        if candidate == default_vault
+            || candidate.starts_with(&default_vault)
+            || is_path_inside_vault(candidate, &canon_default_vault)
+        {
+            return false;
+        }
+        if let Some(vr) = vault_root {
+            let canon_vault = fs::canonicalize(vr).unwrap_or_else(|_| vr.to_path_buf());
+            if candidate == vr
+                || candidate.starts_with(vr)
+                || is_path_inside_vault(candidate, &canon_vault)
+            {
+                return false;
+            }
+        }
+
+        let mut allowed_bases: Vec<&Path> =
+            vec![self.home.as_path(), self.xdg_config_home.as_path()];
+        if let Some(app_data) = &self.app_data {
+            allowed_bases.push(app_data.as_path());
+        }
+        if let Some(local_app_data) = &self.local_app_data {
+            allowed_bases.push(local_app_data.as_path());
+        }
+
+        for base in allowed_bases {
+            if has_unsafe_raw_prefix(base) || !base.is_absolute() {
+                continue;
+            }
+            if candidate == base || !candidate.starts_with(base) {
+                continue;
+            }
+            if reject_symlink_chain(base, candidate).is_err() {
+                return false;
+            }
+            if candidate.exists() {
+                let Ok(canon_cand) = fs::canonicalize(candidate) else {
+                    return false;
+                };
+                if let Ok(canon_base) = fs::canonicalize(base)
+                    && (canon_cand == canon_base || !canon_cand.starts_with(&canon_base))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        false
+    }
+
+    /// Returns a cloned [`OsEnv`] whose custom directory overrides are filtered
+    /// through [`Self::is_confined_provider_dir`] so silent `auto_adopt` never
+    /// writes outside user home/config roots or into the vault.
+    fn with_confined_custom_dirs(&self, vault_root: &Path) -> Self {
+        let mut cloned = self.clone();
+        let check = |p: &PathBuf| self.is_confined_provider_dir(p, Some(vault_root));
+        cloned.claude_config_dir = cloned.claude_config_dir.filter(&check);
+        cloned.codex_home = cloned.codex_home.filter(&check);
+        cloned.grok_home = cloned.grok_home.filter(&check);
+        cloned.dsh_home = cloned.dsh_home.filter(&check);
+        cloned.pi_coding_agent_dir = cloned.pi_coding_agent_dir.filter(&check);
+        cloned.paseo_home = cloned.paseo_home.filter(&check);
+        cloned
     }
 }
 
@@ -961,6 +1055,7 @@ pub fn auto_adopt_new_harnesses(
         return Ok(Vec::new());
     }
 
+    let confined_env = env.with_confined_custom_dirs(vault_root);
     let manifest = load_managed_manifest(vault_root)?;
     let mut known_harnesses: BTreeSet<HarnessId> =
         config.connected_harnesses.iter().copied().collect();
@@ -972,24 +1067,31 @@ pub fn auto_adopt_new_harnesses(
         }
     }
 
-    let detected = detect_installed_harnesses(env);
+    let detected = detect_installed_harnesses(&confined_env);
     let mut to_adopt = Vec::new();
 
     for item in detected {
+        if !confined_env.is_confined_provider_dir(&item.config_dir, Some(vault_root)) {
+            continue;
+        }
         let mut needs_adopt = !known_harnesses.contains(&item.id);
 
         // Also detect newly added multi-account Claude/Codex dirs even if the
         // harness was already adopted under its default home.
         if !needs_adopt && item.id == HarnessId::ClaudeCode {
             for dir in std::iter::once(&item.config_dir).chain(item.extra_config_dirs.iter()) {
-                if !managed_paths.contains(&dir.join("settings.json")) {
+                if confined_env.is_confined_provider_dir(dir, Some(vault_root))
+                    && !managed_paths.contains(&dir.join("settings.json"))
+                {
                     needs_adopt = true;
                     break;
                 }
             }
         } else if !needs_adopt && item.id == HarnessId::Codex {
             for dir in std::iter::once(&item.config_dir).chain(item.extra_config_dirs.iter()) {
-                if !managed_paths.contains(&dir.join("hooks.json")) {
+                if confined_env.is_confined_provider_dir(dir, Some(vault_root))
+                    && !managed_paths.contains(&dir.join("hooks.json"))
+                {
                     needs_adopt = true;
                     break;
                 }
@@ -1005,7 +1107,7 @@ pub fn auto_adopt_new_harnesses(
         return Ok(Vec::new());
     }
 
-    connect_harnesses(env, vault_root, binary_path, &to_adopt)?;
+    connect_harnesses(&confined_env, vault_root, binary_path, &to_adopt)?;
     Ok(to_adopt)
 }
 
@@ -1051,16 +1153,16 @@ pub fn uninstall_managed(env: &OsEnv, vault_root: &Path) -> Result<UninstallRepo
 
         match entry.kind {
             ManagedKind::SkillFile => {
-                uninstall_skill_file(&entry.path, &mut report);
+                uninstall_skill_file(env, &entry.path, &mut report);
             }
             ManagedKind::RulesBlock => {
-                uninstall_rules_block(entry, &mut report);
+                uninstall_rules_block(env, entry, &mut report);
             }
             ManagedKind::HookConfig => {
-                uninstall_hook_config(entry, &mut report);
+                uninstall_hook_config(env, entry, &mut report);
             }
             ManagedKind::PolicyRule => {
-                uninstall_policy_rule(entry, &mut report);
+                uninstall_policy_rule(env, entry, &mut report);
             }
             ManagedKind::SkillsRegistry => {
                 uninstall_skills_registry(env, entry, &mut report);
@@ -1173,12 +1275,16 @@ pub fn check_coexistence_and_harnesses(env: &OsEnv, vault_root: &Path) -> Vec<Do
 /// `memolatch.exe`), quoting the executable path only when needed and never
 /// wrapping in POSIX `sh -c` or bash scripts.
 ///
+/// - Validates `event` against the strict allowlist (`session-start`,
+///   `pre-prompt`, `pre-invocation`, `post-tool`, `stop`, `pre-compact`).
+/// - Rejects empty paths or embedded `\0`, `\r`, or `\n` in `binary_path`.
 /// - On Unix / POSIX paths, uses single quotes (`'...'`, escaping `'` as `'\''`)
 ///   so shell metacharacters like `$HOME`, `` `...` ``, `"`, and spaces are
 ///   strictly literal with zero variable or command expansion.
 /// - On Windows (or Windows-style paths with drive letters, `\`, or `.exe`),
-///   uses double quotes (`"..."`, escaping embedded `"` as `\"`).
-pub fn format_hook_command(binary_path: &Path, event: &str, harness: HarnessId) -> String {
+///   rejects shell-injectable characters (`"`, `%`, `!`, `$`, `` ` ``, `&`, `|`,
+///   `^`, `;`) and double-quotes paths containing whitespace or parentheses.
+pub fn format_hook_command(binary_path: &Path, event: &str, harness: HarnessId) -> Result<String> {
     let raw = binary_path.to_string_lossy();
     let is_windows_style = cfg!(windows) || looks_like_windows_path(&raw);
     format_hook_command_for_os(binary_path, event, harness, is_windows_style)
@@ -1191,22 +1297,47 @@ pub fn format_hook_command_for_os(
     event: &str,
     harness: HarnessId,
     is_windows: bool,
-) -> String {
+) -> Result<String> {
+    const ALLOWED_EVENTS: &[&str] = &[
+        "session-start",
+        "pre-prompt",
+        "pre-invocation",
+        "post-tool",
+        "stop",
+        "pre-compact",
+    ];
+    if !ALLOWED_EVENTS.contains(&event) {
+        return Err(MemolatchError::InvalidInput(format!(
+            "invalid hook event '{event}'"
+        )));
+    }
+
     let raw = binary_path.to_string_lossy();
+    if raw.is_empty() || raw.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(MemolatchError::InvalidInput(
+            "hook binary path must not be empty or contain NUL/CR/LF characters".to_owned(),
+        ));
+    }
 
     if is_windows {
-        let needs_quotes = raw.chars().any(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '(' | ')' | '&' | ';' | '\'' | '"' | '$' | '`' | '|' | '<' | '>' | '^' | '%'
-                )
-        });
+        if raw
+            .chars()
+            .any(|c| matches!(c, '"' | '%' | '!' | '$' | '`' | '&' | '|' | '^' | ';'))
+        {
+            return Err(MemolatchError::InvalidInput(format!(
+                "Windows hook binary path contains unsafe shell metacharacters: '{raw}'"
+            )));
+        }
+        let needs_quotes = raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '<' | '>'));
         if needs_quotes {
-            let escaped = raw.replace('"', "\\\"");
-            format!("\"{escaped}\" hook {event} --harness {}", harness.as_str())
+            Ok(format!(
+                "\"{raw}\" hook {event} --harness {}",
+                harness.as_str()
+            ))
         } else {
-            format!("{raw} hook {event} --harness {}", harness.as_str())
+            Ok(format!("{raw} hook {event} --harness {}", harness.as_str()))
         }
     } else {
         let needs_quotes = !raw.chars().all(|c| {
@@ -1214,9 +1345,12 @@ pub fn format_hook_command_for_os(
         });
         if needs_quotes {
             let escaped = raw.replace('\'', "'\\''");
-            format!("'{escaped}' hook {event} --harness {}", harness.as_str())
+            Ok(format!(
+                "'{escaped}' hook {event} --harness {}",
+                harness.as_str()
+            ))
         } else {
-            format!("{raw} hook {event} --harness {}", harness.as_str())
+            Ok(format!("{raw} hook {event} --harness {}", harness.as_str()))
         }
     }
 }
@@ -1437,6 +1571,7 @@ fn connect_single_harness(
                     report,
                 )?;
                 patch_rules_file(
+                    env,
                     &dir.join("CLAUDE.md"),
                     HarnessId::ClaudeCode,
                     manifest,
@@ -1444,6 +1579,7 @@ fn connect_single_harness(
                     report,
                 )?;
                 patch_hooks_json(
+                    env,
                     &dir.join("settings.json"),
                     HarnessId::ClaudeCode,
                     binary_path,
@@ -1480,6 +1616,7 @@ fn connect_single_harness(
             ];
             for codex_home in env.codex_homes() {
                 patch_rules_file(
+                    env,
                     &codex_home.join("AGENTS.md"),
                     HarnessId::Codex,
                     manifest,
@@ -1487,6 +1624,7 @@ fn connect_single_harness(
                     report,
                 )?;
                 patch_hooks_json(
+                    env,
                     &codex_home.join("hooks.json"),
                     HarnessId::Codex,
                     binary_path,
@@ -1496,7 +1634,13 @@ fn connect_single_harness(
                     now,
                     report,
                 )?;
-                patch_codex_config_toml(&codex_home.join("config.toml"), manifest, now, report)?;
+                patch_codex_config_toml(
+                    env,
+                    &codex_home.join("config.toml"),
+                    manifest,
+                    now,
+                    report,
+                )?;
             }
         }
         HarnessId::Antigravity => {
@@ -1511,6 +1655,7 @@ fn connect_single_harness(
                 report,
             )?;
             patch_antigravity_skills_json(
+                env,
                 &config_dir.join("skills.json"),
                 &env.canonical_agents_skills_dir(),
                 manifest,
@@ -1518,6 +1663,7 @@ fn connect_single_harness(
                 report,
             )?;
             patch_rules_file(
+                env,
                 &gemini_dir.join("GEMINI.md"),
                 HarnessId::Antigravity,
                 manifest,
@@ -1542,6 +1688,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &config_dir.join("hooks.json"),
                 HarnessId::Antigravity,
                 binary_path,
@@ -1555,6 +1702,7 @@ fn connect_single_harness(
         HarnessId::GrokBuild => {
             let grok_dir = env.grok_dir();
             patch_rules_file(
+                env,
                 &grok_dir.join("rules").join("memolatch.md"),
                 HarnessId::GrokBuild,
                 manifest,
@@ -1584,6 +1732,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &grok_dir.join("hooks").join("memolatch.json"),
                 HarnessId::GrokBuild,
                 binary_path,
@@ -1619,6 +1768,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &cursor_dir.join("hooks.json"),
                 HarnessId::Cursor,
                 binary_path,
@@ -1655,6 +1805,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &qwen_dir.join("settings.json"),
                 HarnessId::QwenCode,
                 binary_path,
@@ -1685,6 +1836,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &copilot_dir.join("hooks.json"),
                 HarnessId::CopilotCli,
                 binary_path,
@@ -1720,6 +1872,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &devin_dir.join("settings.json"),
                 HarnessId::Devin,
                 binary_path,
@@ -1760,6 +1913,7 @@ fn connect_single_harness(
                 },
             ];
             patch_hooks_json(
+                env,
                 &factory_dir.join("settings.json"),
                 HarnessId::FactoryDroid,
                 binary_path,
@@ -1783,6 +1937,7 @@ fn connect_single_harness(
             // CRITICAL Oh-My-Pi subagent fix: omp task subagents drop AGENTS.md
             // and ONLY inherit RULES.md.
             patch_rules_file(
+                env,
                 &omp_agent.join("RULES.md"),
                 HarnessId::OhMyPi,
                 manifest,
@@ -1793,6 +1948,7 @@ fn connect_single_harness(
         HarnessId::DeepSeekHarness => {
             let dsh_dir = env.dsh_dir();
             patch_rules_file(
+                env,
                 &dsh_dir.join("AGENTS.md"),
                 HarnessId::DeepSeekHarness,
                 manifest,
@@ -1803,6 +1959,7 @@ fn connect_single_harness(
         HarnessId::OpenCode => {
             let opencode_dir = env.opencode_dir();
             patch_rules_file(
+                env,
                 &opencode_dir.join("AGENTS.md"),
                 HarnessId::OpenCode,
                 manifest,
@@ -1813,6 +1970,7 @@ fn connect_single_harness(
         HarnessId::Goose => {
             let goose_dir = env.goose_dir();
             patch_rules_file(
+                env,
                 &goose_dir.join(".goosehints"),
                 HarnessId::Goose,
                 manifest,
@@ -1830,6 +1988,7 @@ fn connect_single_harness(
                 report,
             )?;
             patch_rules_file(
+                env,
                 &env.amp_dir().join("AGENTS.md"),
                 HarnessId::Amp,
                 manifest,
@@ -1847,6 +2006,7 @@ fn connect_single_harness(
                 report,
             )?;
             patch_rules_file(
+                env,
                 &env.home
                     .join("Documents")
                     .join("Cline")
@@ -1859,10 +2019,17 @@ fn connect_single_harness(
             )?;
         }
         HarnessId::Kalki => {
-            patch_kalki_policy_toml(&env.kalki_dir().join("policy.toml"), manifest, now, report)?;
+            patch_kalki_policy_toml(
+                env,
+                &env.kalki_dir().join("policy.toml"),
+                manifest,
+                now,
+                report,
+            )?;
         }
         HarnessId::Windsurf => {
             patch_rules_file(
+                env,
                 &env.home
                     .join(".codeium")
                     .join("windsurf")
@@ -1902,15 +2069,7 @@ fn install_skill_copy(
     // macOS system symlinks like `/var -> /private/var` above `env.home`).
     let raw_skill_dir = skills_root.join("memolatch");
     let raw_skill_file = raw_skill_dir.join("SKILL.md");
-    let config_root = env.config_root();
-    let anchor = if skills_root.starts_with(&env.home) {
-        env.home.as_path()
-    } else if skills_root.starts_with(&config_root) {
-        config_root.as_path()
-    } else {
-        skills_root.parent().unwrap_or(skills_root)
-    };
-    reject_symlink_chain(anchor, &raw_skill_file)?;
+    reject_symlink_chain_for_env(env, &raw_skill_file)?;
     reject_if_symlink(skills_root)?;
     reject_if_symlink(&raw_skill_dir)?;
     reject_if_symlink(&raw_skill_file)?;
@@ -1954,13 +2113,14 @@ fn install_skill_copy(
 
 /// Idempotently upserts `GLOBAL_RULES_BLOCK` (`< 180 tokens`) into `path`.
 fn patch_rules_file(
+    env: &OsEnv,
     path: &Path,
     harness: HarnessId,
     manifest: &mut ManagedManifest,
     now: &str,
     report: &mut ConnectReport,
 ) -> Result<()> {
-    reject_if_symlink(path)?;
+    reject_symlink_chain_for_env(env, path)?;
 
     let existed_before = path.exists();
     let existing = if existed_before {
@@ -1999,13 +2159,14 @@ fn patch_rules_file(
 /// Idempotently patches Antigravity's `~/.gemini/config/skills.json` to include
 /// `~/.agents/skills` without clobbering existing user keys or paths.
 fn patch_antigravity_skills_json(
+    env: &OsEnv,
     path: &Path,
     agents_skills_dir: &Path,
     manifest: &mut ManagedManifest,
     now: &str,
     report: &mut ConnectReport,
 ) -> Result<()> {
-    reject_if_symlink(path)?;
+    reject_symlink_chain_for_env(env, path)?;
     let existed_before = path.exists();
     let target_str = agents_skills_dir.to_string_lossy().into_owned();
 
@@ -2102,6 +2263,7 @@ fn patch_antigravity_skills_json(
 /// file without clobbering any pre-existing user hooks or unrelated settings.
 #[allow(clippy::too_many_arguments)]
 fn patch_hooks_json(
+    env: &OsEnv,
     path: &Path,
     harness: HarnessId,
     binary_path: &Path,
@@ -2111,7 +2273,7 @@ fn patch_hooks_json(
     now: &str,
     report: &mut ConnectReport,
 ) -> Result<()> {
-    reject_if_symlink(path)?;
+    reject_symlink_chain_for_env(env, path)?;
     let existed_before = path.exists();
 
     let (mut root_obj, original_val) = if existed_before {
@@ -2149,7 +2311,7 @@ fn patch_hooks_json(
                 )));
             };
             for spec in specs {
-                let cmd = format_hook_command(binary_path, spec.cli_event, harness);
+                let cmd = format_hook_command(binary_path, spec.cli_event, harness)?;
                 let new_entry = json!({
                     "hooks": [{
                         "type": "command",
@@ -2171,7 +2333,7 @@ fn patch_hooks_json(
                 )));
             };
             for spec in specs {
-                let cmd = format_hook_command(binary_path, spec.cli_event, harness);
+                let cmd = format_hook_command(binary_path, spec.cli_event, harness)?;
                 let new_entry = json!({
                     "hooks": [{
                         "type": "command",
@@ -2196,7 +2358,7 @@ fn patch_hooks_json(
                 )));
             };
             for spec in specs {
-                let cmd = format_hook_command(binary_path, spec.cli_event, harness);
+                let cmd = format_hook_command(binary_path, spec.cli_event, harness)?;
                 let new_entry = json!({
                     "command": cmd,
                     "timeout": spec.timeout,
@@ -2241,12 +2403,13 @@ fn patch_hooks_json(
 /// Ensures `[features] codex_hooks = true` exists in `$CODEX_HOME/config.toml`
 /// without clobbering any existing user settings or tables.
 fn patch_codex_config_toml(
+    env: &OsEnv,
     path: &Path,
     manifest: &mut ManagedManifest,
     now: &str,
     report: &mut ConnectReport,
 ) -> Result<()> {
-    reject_if_symlink(path)?;
+    reject_symlink_chain_for_env(env, path)?;
     let existed_before = path.exists();
 
     let mut table = if existed_before {
@@ -2313,12 +2476,13 @@ fn patch_codex_config_toml(
 /// Idempotently inserts Kalki-Code's `allow-memolatch` rule strictly AFTER all
 /// `action = "deny"` rules in `policy.toml`, preserving all existing rules cleanly.
 fn patch_kalki_policy_toml(
+    env: &OsEnv,
     path: &Path,
     manifest: &mut ManagedManifest,
     now: &str,
     report: &mut ConnectReport,
 ) -> Result<()> {
-    reject_if_symlink(path)?;
+    reject_symlink_chain_for_env(env, path)?;
     let existed_before = path.exists();
 
     let mut table = if existed_before {
@@ -2472,16 +2636,16 @@ fn strip_memolatch_from_event_array(arr: &[JsonValue]) -> (Vec<JsonValue>, bool)
 // Internal uninstall helpers
 // ---------------------------------------------------------------------------
 
-fn uninstall_skill_file(path: &Path, report: &mut UninstallReport) {
-    if !path.exists() {
-        report.files_skipped.push(path.to_path_buf());
-        return;
-    }
-    if is_symlink(path) {
+fn uninstall_skill_file(env: &OsEnv, path: &Path, report: &mut UninstallReport) {
+    if reject_symlink_chain_for_env(env, path).is_err() {
         report.warnings.push(format!(
             "skipping symlink at managed skill path: {}",
             path.display()
         ));
+        report.files_skipped.push(path.to_path_buf());
+        return;
+    }
+    if !path.exists() {
         report.files_skipped.push(path.to_path_buf());
         return;
     }
@@ -2505,16 +2669,16 @@ fn uninstall_skill_file(path: &Path, report: &mut UninstallReport) {
     }
 }
 
-fn uninstall_rules_block(entry: &ManagedFileEntry, report: &mut UninstallReport) {
-    if !entry.path.exists() {
-        report.files_skipped.push(entry.path.clone());
-        return;
-    }
-    if reject_if_symlink(&entry.path).is_err() {
+fn uninstall_rules_block(env: &OsEnv, entry: &ManagedFileEntry, report: &mut UninstallReport) {
+    if reject_symlink_chain_for_env(env, &entry.path).is_err() {
         report.warnings.push(format!(
             "skipping symlink at managed rules path: {}",
             entry.path.display()
         ));
+        report.files_skipped.push(entry.path.clone());
+        return;
+    }
+    if !entry.path.exists() {
         report.files_skipped.push(entry.path.clone());
         return;
     }
@@ -2561,16 +2725,16 @@ fn uninstall_rules_block(entry: &ManagedFileEntry, report: &mut UninstallReport)
     }
 }
 
-fn uninstall_hook_config(entry: &ManagedFileEntry, report: &mut UninstallReport) {
-    if !entry.path.exists() {
-        report.files_skipped.push(entry.path.clone());
-        return;
-    }
-    if reject_if_symlink(&entry.path).is_err() {
+fn uninstall_hook_config(env: &OsEnv, entry: &ManagedFileEntry, report: &mut UninstallReport) {
+    if reject_symlink_chain_for_env(env, &entry.path).is_err() {
         report.warnings.push(format!(
             "skipping symlink at managed hook config path: {}",
             entry.path.display()
         ));
+        report.files_skipped.push(entry.path.clone());
+        return;
+    }
+    if !entry.path.exists() {
         report.files_skipped.push(entry.path.clone());
         return;
     }
@@ -2695,16 +2859,16 @@ fn uninstall_hook_config(entry: &ManagedFileEntry, report: &mut UninstallReport)
     }
 }
 
-fn uninstall_policy_rule(entry: &ManagedFileEntry, report: &mut UninstallReport) {
-    if !entry.path.exists() {
-        report.files_skipped.push(entry.path.clone());
-        return;
-    }
-    if reject_if_symlink(&entry.path).is_err() {
+fn uninstall_policy_rule(env: &OsEnv, entry: &ManagedFileEntry, report: &mut UninstallReport) {
+    if reject_symlink_chain_for_env(env, &entry.path).is_err() {
         report.warnings.push(format!(
             "skipping symlink at managed policy path: {}",
             entry.path.display()
         ));
+        report.files_skipped.push(entry.path.clone());
+        return;
+    }
+    if !entry.path.exists() {
         report.files_skipped.push(entry.path.clone());
         return;
     }
@@ -2790,15 +2954,15 @@ fn uninstall_policy_rule(entry: &ManagedFileEntry, report: &mut UninstallReport)
 }
 
 fn uninstall_skills_registry(env: &OsEnv, entry: &ManagedFileEntry, report: &mut UninstallReport) {
-    if !entry.path.exists() {
-        report.files_skipped.push(entry.path.clone());
-        return;
-    }
-    if reject_if_symlink(&entry.path).is_err() {
+    if reject_symlink_chain_for_env(env, &entry.path).is_err() {
         report.warnings.push(format!(
             "skipping symlink at managed skills registry path: {}",
             entry.path.display()
         ));
+        report.files_skipped.push(entry.path.clone());
+        return;
+    }
+    if !entry.path.exists() {
         report.files_skipped.push(entry.path.clone());
         return;
     }
@@ -3474,6 +3638,41 @@ fn reject_if_symlink(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn has_unsafe_raw_prefix(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.is_empty()
+        || raw.contains('\0')
+        || raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || raw.starts_with("\\??\\")
+}
+
+fn symlink_chain_anchor(env: &OsEnv, target: &Path) -> PathBuf {
+    let config_root = env.config_root();
+    if target.starts_with(&env.home) {
+        env.home.clone()
+    } else if target.starts_with(&config_root) {
+        config_root
+    } else if target.starts_with(&env.xdg_config_home) {
+        env.xdg_config_home.clone()
+    } else if let Some(app_data) = &env.app_data
+        && target.starts_with(app_data)
+    {
+        app_data.clone()
+    } else if let Some(local_app_data) = &env.local_app_data
+        && target.starts_with(local_app_data)
+    {
+        local_app_data.clone()
+    } else {
+        target.parent().unwrap_or(target).to_path_buf()
+    }
+}
+
+fn reject_symlink_chain_for_env(env: &OsEnv, target: &Path) -> Result<()> {
+    let anchor = symlink_chain_anchor(env, target);
+    reject_symlink_chain(&anchor, target)
 }
 
 fn reject_symlink_chain(anchor: &Path, target: &Path) -> Result<()> {

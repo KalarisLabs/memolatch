@@ -1167,3 +1167,132 @@ fn render_vault_markdown_with_preamble_roundtrips_user_intro_and_subheadings() {
     assert_eq!(reparsed.preamble, preamble);
     assert_eq!(reparsed.sections.len(), 1);
 }
+
+#[test]
+fn csv_attr_delimiter_injection_and_control_chars_are_defended() {
+    let mut entry = sample_entry(
+        "mem_01JCSVDELIM00000000000001",
+        Lane::C,
+        EntryKind::Advisory,
+        EntryStatus::Active,
+        "2026-12-24T12:00:00Z",
+        "CSV delimiter injection test",
+        "Body text.",
+    );
+    entry.confirmed_sessions = vec!["s1,s2".to_owned(), "s3\ns4\0".to_owned()];
+    entry.tags = vec!["a,b".to_owned(), "100%".to_owned(), "clean\rtag".to_owned()];
+    entry.evidence_refs = vec!["ev_1,ev_2".to_owned()];
+
+    let rendered = render_entry_block(&entry);
+    assert!(
+        rendered.contains("confirmed=\"s1%2Cs2,s3s4\""),
+        "expected percent-encoded comma and stripped controls in confirmed attr: {rendered}"
+    );
+    assert!(
+        rendered.contains("refs=\"ev_1%2Cev_2\""),
+        "expected percent-encoded comma in refs attr: {rendered}"
+    );
+    assert!(
+        rendered.contains("tags=\"100%25,a%2Cb,cleantag\""),
+        "expected percent-encoded comma/percent in tags attr: {rendered}"
+    );
+
+    let doc = format!("{rendered}\n");
+    let parsed = parse_vault_markdown(&doc).expect("parse csv roundtrip");
+    assert_eq!(parsed.sections.len(), 1);
+    match &parsed.sections[0] {
+        ParsedSection::Entry(block) => {
+            assert_eq!(
+                block.confirmed_sessions,
+                vec!["s1,s2".to_owned(), "s3s4".to_owned()],
+                "\"s1,s2\" must NEVER split into two distinct sessions"
+            );
+            assert_eq!(
+                block.tags,
+                vec!["100%".to_owned(), "a,b".to_owned(), "cleantag".to_owned()]
+            );
+            assert_eq!(block.evidence_refs, vec!["ev_1,ev_2".to_owned()]);
+        }
+        other @ ParsedSection::HumanFreehand { .. } => {
+            panic!("expected ParsedSection::Entry, got {other:?}")
+        }
+    }
+
+    // Raw or percent-encoded control chars in tampered ml:entry CSV attributes must be rejected.
+    for tampered in [
+        "<!-- ml:entry id=\"mem_1\" lane=\"C\" kind=\"advisory\" confirmed=\"s1&#10;s2\" -->\n### T\n<!-- /ml:entry -->\n",
+        "<!-- ml:entry id=\"mem_1\" lane=\"C\" kind=\"advisory\" confirmed=\"s1%0As2\" -->\n### T\n<!-- /ml:entry -->\n",
+        "<!-- ml:entry id=\"mem_1\" lane=\"C\" kind=\"advisory\" tags=\"t1%00t2\" -->\n### T\n<!-- /ml:entry -->\n",
+        "<!-- ml:entry id=\"mem_1\" lane=\"C\" kind=\"advisory\" refs=\"ev_1&#13;ev_2\" -->\n### T\n<!-- /ml:entry -->\n",
+    ] {
+        assert!(
+            matches!(
+                parse_vault_markdown(tampered),
+                Err(MemolatchError::Serialization(_))
+            ),
+            "expected Serialization error for control char in CSV attr:\n{tampered}"
+        );
+    }
+}
+
+#[test]
+fn wikilink_extractor_backtick_runs_stay_linear_time() {
+    use std::time::Instant;
+
+    // 500 distinct unmatched backtick run lengths (3..=502, ~126 KiB) would
+    // trigger O(N^1.5) scanning in a naive implementation.
+    let mut hostile = String::with_capacity(130_000);
+    for len in 3..=502 {
+        for _ in 0..len {
+            hostile.push('`');
+        }
+        hostile.push(' ');
+    }
+    hostile.push_str("See [[LinearTarget]] and `[[IgnoredInline]]` and ``[[AlsoIgnored]]``.");
+
+    let start = Instant::now();
+    let links = extract_wikilinks(&hostile);
+    let elapsed_ms = start.elapsed().as_millis();
+
+    assert_eq!(links, vec!["LinearTarget".to_owned()]);
+    assert!(
+        elapsed_ms < 200,
+        "extract_wikilinks exceeded linear-time budget: {elapsed_ms} ms"
+    );
+}
+
+#[test]
+fn yaml_frontmatter_roundtrip_quotes_braces_tags_and_embedded_anchors() {
+    let meta = VaultFrontmatterMeta {
+        schema_version: 1,
+        scope: Some(Scope::Project),
+        project_id: Some("a1b2c3d4e5f6".to_owned()),
+        project_slug: Some("proj{one}!!v2".to_owned()),
+        file_kind: Some("decisions".to_owned()),
+        lane: Some(Lane::B),
+        updated_at: Some("2026-12-24T13:00:00Z".to_owned()),
+        tags: vec![
+            "a{b}".to_owned(),
+            "c}d".to_owned(),
+            "foo!!bar".to_owned(),
+            "x &anchor".to_owned(),
+            "y *alias".to_owned(),
+        ],
+        extra_lines: Vec::new(),
+    };
+
+    let rendered = render_vault_markdown(&meta, "Roundtrip Quoting", &[]);
+    let reparsed =
+        parse_frontmatter(&rendered).expect("re-rendered frontmatter must parse cleanly");
+    assert_eq!(reparsed.get_str("project_slug"), Some("proj{one}!!v2"));
+    assert_eq!(
+        reparsed.fields.get("tags"),
+        Some(&FrontmatterValue::List(vec![
+            Cow::Borrowed("a{b}"),
+            Cow::Borrowed("c}d"),
+            Cow::Borrowed("foo!!bar"),
+            Cow::Borrowed("x &anchor"),
+            Cow::Borrowed("y *alias"),
+        ]))
+    );
+}

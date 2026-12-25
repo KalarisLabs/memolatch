@@ -1504,19 +1504,39 @@ fn cmd_open(vault_override: Option<&Path>) -> Result<ExitCode> {
 }
 
 fn open_in_os(path: &Path) -> io::Result<()> {
+    let canonical = std::fs::canonicalize(path)?;
+    if !canonical.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vault path is not a directory",
+        ));
+    }
     #[cfg(target_os = "macos")]
     {
-        ProcessCommand::new("open").arg(path).spawn()?;
+        ProcessCommand::new("/usr/bin/open")
+            .arg("--")
+            .arg(&canonical)
+            .spawn()?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
     {
-        ProcessCommand::new("explorer.exe").arg(path).spawn()?;
+        let explorer = std::env::var_os("WINDIR")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("explorer.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+        let target = canonical
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|rest| !rest.starts_with(r"UNC\"))
+            .map(PathBuf::from)
+            .unwrap_or(canonical);
+        ProcessCommand::new(explorer).arg(target).spawn()?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        ProcessCommand::new("xdg-open").arg(path).spawn()?;
+        ProcessCommand::new("xdg-open").arg(&canonical).spawn()?;
         Ok(())
     }
 }

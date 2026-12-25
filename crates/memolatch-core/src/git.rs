@@ -16,6 +16,8 @@ use crate::error::{MemolatchError, Result};
 use crate::types::ProjectIdentity;
 
 const MAX_GIT_META_BYTES: u64 = 1024 * 1024; // 1 MiB safety bound for .git metadata reads
+const MAX_BLAKE3_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety bound for blake3_file
+const MAX_GIT_REF_LEN: usize = 256;
 const MAX_SYMREF_DEPTH: usize = 5;
 const RENAME_BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 150];
 const MAX_SLUG_LEN: usize = 64;
@@ -194,15 +196,32 @@ pub fn disambiguate_slug(base: &str, project_id: &str) -> String {
     }
 }
 
-/// Computes the lower-hex BLAKE3 digest of a file on disk using streaming I/O.
+/// Computes the lower-hex BLAKE3 digest of a file on disk using streaming I/O
+/// bounded to 64 MiB.
 pub fn blake3_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_BLAKE3_FILE_BYTES
+    {
+        return Err(MemolatchError::InvalidInput(format!(
+            "file '{}' exceeds 64 MiB safety limit for hashing",
+            path.display()
+        )));
+    }
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 16 * 1024];
+    let mut total_read: u64 = 0;
     loop {
         let read = file.read(&mut buf)?;
         if read == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        if total_read > MAX_BLAKE3_FILE_BYTES {
+            return Err(MemolatchError::InvalidInput(format!(
+                "file '{}' exceeds 64 MiB safety limit for hashing",
+                path.display()
+            )));
         }
         hasher.update(&buf[..read]);
     }
@@ -227,7 +246,7 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent)?;
+    create_dir_all_secure(parent)?;
 
     let file_name = path
         .file_name()
@@ -342,7 +361,13 @@ fn discover_git_repo(fs_start: &Path) -> Result<Option<DiscoveredGitRepo>> {
 
     while let Some(dir) = current {
         let dot_git = dir.join(".git");
-        match fs::metadata(&dot_git) {
+        match fs::symlink_metadata(&dot_git) {
+            Ok(sym_meta) if sym_meta.file_type().is_symlink() => {
+                return Err(MemolatchError::PathTraversal(format!(
+                    "symlinked .git entry rejected at '{}'",
+                    dot_git.display()
+                )));
+            }
             Ok(meta) if meta.is_dir() => {
                 let git_dir = fs::canonicalize(&dot_git).unwrap_or(dot_git);
                 let common_dir = resolve_common_dir(&git_dir)?;
@@ -362,7 +387,9 @@ fn discover_git_repo(fs_start: &Path) -> Result<Option<DiscoveredGitRepo>> {
                     )));
                 };
 
+                validate_git_pointer_str(gitdir_val, "gitdir")?;
                 let git_dir_raw = resolve_relative_path(dir, Path::new(gitdir_val));
+                reject_symlink_target(&git_dir_raw, "gitdir")?;
                 let git_dir = fs::canonicalize(&git_dir_raw).unwrap_or(git_dir_raw);
                 let common_dir = resolve_common_dir(&git_dir)?;
                 let primary_root = derive_primary_root(dir, &git_dir, &common_dir);
@@ -397,17 +424,51 @@ fn parse_gitdir_pointer(contents: &str) -> Option<&str> {
 
 fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf> {
     let commondir_file = git_dir.join("commondir");
-    if let Ok(meta) = fs::metadata(&commondir_file)
-        && meta.is_file()
-    {
-        let raw = read_bounded_utf8(&commondir_file)?;
-        let target = raw.trim();
-        if !target.is_empty() {
-            let resolved = resolve_relative_path(git_dir, Path::new(target));
-            return Ok(fs::canonicalize(&resolved).unwrap_or(resolved));
+    if let Ok(sym_meta) = fs::symlink_metadata(&commondir_file) {
+        if sym_meta.file_type().is_symlink() {
+            return Err(MemolatchError::PathTraversal(format!(
+                "symlinked commondir file rejected at '{}'",
+                commondir_file.display()
+            )));
+        }
+        if sym_meta.is_file() {
+            let raw = read_bounded_utf8(&commondir_file)?;
+            let target = raw.trim();
+            if !target.is_empty() {
+                validate_git_pointer_str(target, "commondir")?;
+                let resolved = resolve_relative_path(git_dir, Path::new(target));
+                reject_symlink_target(&resolved, "commondir")?;
+                return Ok(fs::canonicalize(&resolved).unwrap_or(resolved));
+            }
         }
     }
     Ok(git_dir.to_path_buf())
+}
+
+fn validate_git_pointer_str(raw: &str, label: &str) -> Result<()> {
+    if raw.contains('\0') {
+        return Err(MemolatchError::PathTraversal(format!(
+            "git {label} pointer contains NUL byte"
+        )));
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err(MemolatchError::PathTraversal(format!(
+            "UNC/device path rejected in git {label} pointer: '{raw}'"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_symlink_target(path: &Path, label: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(MemolatchError::PathTraversal(format!(
+            "symlinked git {label} target rejected: '{}'",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn derive_primary_root(worktree_dir: &Path, git_dir: &Path, common_dir: &Path) -> PathBuf {
@@ -548,6 +609,9 @@ fn read_worktree_head(
 
     if let Some(ref_target) = trimmed.strip_prefix("ref:") {
         let ref_name = ref_target.trim();
+        if !is_safe_git_ref_name(ref_name) {
+            return Ok((None, None));
+        }
         let branch = ref_name
             .strip_prefix("refs/heads/")
             .unwrap_or(ref_name)
@@ -569,7 +633,7 @@ fn resolve_ref_sha(
     ref_name: &str,
     depth: usize,
 ) -> Result<Option<String>> {
-    if depth >= MAX_SYMREF_DEPTH || !is_safe_git_ref_path(ref_name) {
+    if depth >= MAX_SYMREF_DEPTH || !is_safe_git_ref_name(ref_name) {
         return Ok(None);
     }
 
@@ -610,6 +674,15 @@ fn resolve_ref_sha(
     }
 
     Ok(None)
+}
+
+fn is_safe_git_ref_name(ref_name: &str) -> bool {
+    if ref_name.len() > MAX_GIT_REF_LEN || !is_safe_git_ref_path(ref_name) {
+        return false;
+    }
+    !ref_name
+        .chars()
+        .any(|c| c.is_control() || c == '`' || c == '\r' || c == '\n')
 }
 
 fn is_safe_git_ref_path(ref_name: &str) -> bool {
@@ -788,12 +861,62 @@ fn read_bounded_utf8(path: &Path) -> Result<String> {
     })
 }
 
+/// Creates directory `path` and all missing parents with `0o700` permissions on Unix.
+pub(crate) fn create_dir_all_secure(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
+/// Returns an [`OpenOptions`] pre-configured with `0o600` creation mode on Unix.
+pub(crate) fn open_options_secure() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.mode(0o600);
+        opts
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
+}
+
+/// Enforces `0o600` permissions on an existing non-symlink file on Unix.
+pub(crate) fn set_file_mode_0600(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+        {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 fn create_unique_sibling_temp(parent: &Path, file_name: &str, pid: u32) -> Result<(PathBuf, File)> {
     for _ in 0..64 {
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
         let tmp_path = parent.join(tmp_name);
-        match OpenOptions::new()
+        match open_options_secure()
             .write(true)
             .create_new(true)
             .open(&tmp_path)

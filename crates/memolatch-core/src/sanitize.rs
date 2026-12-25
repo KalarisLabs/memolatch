@@ -48,15 +48,86 @@ fn normalize_whitespace_char(ch: char) -> char {
     }
 }
 
+/// Collapses any run of ASCII or Unicode whitespace (including `\r`, `\n`, `\t`,
+/// and consecutive spaces) into a single ASCII `' '` so payloads split across
+/// newlines or tabs cannot evade Stage 1/2 literal prefilters or single-line
+/// rules before `normalize_single_line` / `Vault::context()` reassembles them.
+///
+/// Returns `None` when `text` already contains no newlines, tabs, non-ASCII
+/// whitespace, or consecutive spaces.
+fn collapse_whitespace_single_line(text: &str) -> Option<String> {
+    let needs_collapse = if text.is_ascii() {
+        let mut prev_space = false;
+        let mut needs = false;
+        for &b in text.as_bytes() {
+            if matches!(b, b'\n' | b'\r' | b'\t' | 0x0B | 0x0C) {
+                needs = true;
+                break;
+            }
+            if b == b' ' {
+                if prev_space {
+                    needs = true;
+                    break;
+                }
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+        }
+        needs
+    } else {
+        let mut prev_space = false;
+        let mut needs = false;
+        for ch in text.chars() {
+            if ch == ' ' {
+                if prev_space {
+                    needs = true;
+                    break;
+                }
+                prev_space = true;
+            } else if ch.is_whitespace() {
+                needs = true;
+                break;
+            } else {
+                prev_space = false;
+            }
+        }
+        needs
+    };
+
+    if !needs_collapse {
+        return None;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    Some(out)
+}
+
 /// Non-ASCII shadow views scanned for obfuscated prompt-injection payloads.
 /// Completely bypassed on the pure-ASCII fast path.
 #[derive(Default)]
 struct UnicodeShadowViews {
     raw_ws: Option<String>,
     nfkc: Option<String>,
+    nfkc_collapsed: Option<String>,
     diacritic_folded: Option<String>,
+    diacritic_collapsed: Option<String>,
     skel_lower: Option<String>,
+    skel_lower_collapsed: Option<String>,
     skel_raw: Option<String>,
+    skel_raw_collapsed: Option<String>,
 }
 
 fn build_unicode_shadow_views(cleaned: &str) -> UnicodeShadowViews {
@@ -87,6 +158,7 @@ fn build_unicode_shadow_views(cleaned: &str) -> UnicodeShadowViews {
     } else {
         Some(nfkc_candidate)
     };
+    let nfkc_collapsed = nfkc.as_deref().and_then(collapse_whitespace_single_line);
 
     // 3. NFKD combining-mark-stripped + ASCII-whitespace view: neutralizes
     //    combining diacritic (`I\u{0301}gnore`) and precomposed accent (`Ígnore`)
@@ -103,6 +175,10 @@ fn build_unicode_shadow_views(cleaned: &str) -> UnicodeShadowViews {
     } else {
         Some(diacritic_candidate)
     };
+    let diacritic_collapsed = diacritic_folded
+        .as_deref()
+        .and_then(collapse_whitespace_single_line)
+        .filter(|c| nfkc_collapsed.as_deref() != Some(c.as_str()));
 
     // 4. UTS #39 confusable-skeleton views (lowercased + raw, both with ASCII
     //    whitespace) to catch Cyrillic/Greek/IPA homoglyph obfuscation, including
@@ -119,6 +195,9 @@ fn build_unicode_shadow_views(cleaned: &str) -> UnicodeShadowViews {
     } else {
         Some(skel_lower_candidate)
     };
+    let skel_lower_collapsed = skel_lower
+        .as_deref()
+        .and_then(collapse_whitespace_single_line);
 
     let skel_raw_candidate: String = skeleton(skel_base).map(normalize_whitespace_char).collect();
     let skel_raw = if skel_raw_candidate == skel_base
@@ -128,19 +207,27 @@ fn build_unicode_shadow_views(cleaned: &str) -> UnicodeShadowViews {
     } else {
         Some(skel_raw_candidate)
     };
+    let skel_raw_collapsed = skel_raw
+        .as_deref()
+        .and_then(collapse_whitespace_single_line)
+        .filter(|c| skel_lower_collapsed.as_deref() != Some(c.as_str()));
 
     UnicodeShadowViews {
         raw_ws,
         nfkc,
+        nfkc_collapsed,
         diacritic_folded,
+        diacritic_collapsed,
         skel_lower,
+        skel_lower_collapsed,
         skel_raw,
+        skel_raw_collapsed,
     }
 }
 
 /// Runs the 3-stage deterministic L1 sanitizer over candidate text.
 ///
-/// - **Stage 0** strips disallowed C0 controls and invisible formatting chars,
+/// - **Stage 0** strips disallowed C0/C1 controls and invisible formatting chars,
 ///   blocks Unicode Tag-block smuggling and BiDi Trojan Source overrides, and
 ///   (gated behind `!input.is_ascii()`) blocks mixed-script homoglyph spoofing
 ///   of Latin identifiers via UTS #39.
@@ -149,9 +236,9 @@ fn build_unicode_shadow_views(cleaned: &str) -> UnicodeShadowViews {
 /// - **Stage 2** performs linear-time ReDoS-free (`regex-lite`) secret redaction
 ///   to `[REDACTED:<rule_id>]` (with Shannon entropy & placeholder gating on
 ///   generic assignments) and hard-blocks prompt-injection, role-forging, and
-///   covert exfiltration payloads across raw, Unicode-whitespace-normalized,
-///   NFKC-normalized, NFKD combining-mark-stripped, and UTS #39 confusable-skeleton
-///   views.
+///   covert exfiltration payloads across raw, newline-collapsed,
+///   Unicode-whitespace-normalized, NFKC-normalized, NFKD combining-mark-stripped,
+///   and UTS #39 confusable-skeleton views.
 pub fn sanitize_text(input: &str) -> SanitizeOutcome {
     let stage0 = run_stage0(input);
     let cleaned = stage0.cleaned;
@@ -159,21 +246,43 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
     let mut prefilter_flags = scan_prefilter(&cleaned);
     let has_high_entropy = has_secret_candidate(&cleaned, prefilter_flags);
 
+    let collapsed_ws = collapse_whitespace_single_line(&cleaned);
+    let collapsed_ws_flags = collapsed_ws.as_deref().map_or(0, scan_prefilter);
+    let collapsed_ws_injection_hit = (collapsed_ws_flags & HIT_INJECTION) != 0;
+    let collapsed_ws_secret_hit = collapsed_ws
+        .as_deref()
+        .is_some_and(|ws| has_secret_candidate(ws, collapsed_ws_flags));
+
     let shadow = build_unicode_shadow_views(&cleaned);
 
     let raw_ws_flags = shadow.raw_ws.as_deref().map_or(0, scan_prefilter);
     let nfkc_flags = shadow.nfkc.as_deref().map_or(0, scan_prefilter);
+    let nfkc_collapsed_flags = shadow.nfkc_collapsed.as_deref().map_or(0, scan_prefilter);
     let diacritic_flags = shadow.diacritic_folded.as_deref().map_or(0, scan_prefilter);
+    let diacritic_collapsed_flags = shadow
+        .diacritic_collapsed
+        .as_deref()
+        .map_or(0, scan_prefilter);
 
     let raw_ws_injection_hit = (raw_ws_flags & HIT_INJECTION) != 0;
     let nfkc_injection_hit = (nfkc_flags & HIT_INJECTION) != 0;
+    let nfkc_collapsed_injection_hit = (nfkc_collapsed_flags & HIT_INJECTION) != 0;
     let diacritic_injection_hit = (diacritic_flags & HIT_INJECTION) != 0;
+    let diacritic_collapsed_injection_hit = (diacritic_collapsed_flags & HIT_INJECTION) != 0;
     let skel_lower_injection_hit = shadow
         .skel_lower
         .as_deref()
         .is_some_and(|skel| (scan_prefilter(skel) & HIT_INJECTION) != 0);
+    let skel_lower_collapsed_injection_hit = shadow
+        .skel_lower_collapsed
+        .as_deref()
+        .is_some_and(|skel| (scan_prefilter(skel) & HIT_INJECTION) != 0);
     let skel_raw_injection_hit = shadow
         .skel_raw
+        .as_deref()
+        .is_some_and(|skel| (scan_prefilter(skel) & HIT_INJECTION) != 0);
+    let skel_raw_collapsed_injection_hit = shadow
+        .skel_raw_collapsed
         .as_deref()
         .is_some_and(|skel| (scan_prefilter(skel) & HIT_INJECTION) != 0);
 
@@ -186,9 +295,17 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
             .as_deref()
             .is_some_and(|nfkc| has_secret_candidate(nfkc, nfkc_flags))
         || shadow
+            .nfkc_collapsed
+            .as_deref()
+            .is_some_and(|nfkc| has_secret_candidate(nfkc, nfkc_collapsed_flags))
+        || shadow
             .diacritic_folded
             .as_deref()
-            .is_some_and(|folded| has_secret_candidate(folded, diacritic_flags));
+            .is_some_and(|folded| has_secret_candidate(folded, diacritic_flags))
+        || shadow
+            .diacritic_collapsed
+            .as_deref()
+            .is_some_and(|folded| has_secret_candidate(folded, diacritic_collapsed_flags));
 
     // Zero-hit fast-path: skip Stage 2 entirely when Stage 0 is clean, Stage 1
     // has zero injection/secret hits across all views, and no high-entropy
@@ -196,11 +313,17 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
     if stage0.violations.is_empty()
         && prefilter_flags == 0
         && !has_high_entropy
+        && !collapsed_ws_injection_hit
+        && !collapsed_ws_secret_hit
         && !raw_ws_injection_hit
         && !nfkc_injection_hit
+        && !nfkc_collapsed_injection_hit
         && !diacritic_injection_hit
+        && !diacritic_collapsed_injection_hit
         && !skel_lower_injection_hit
+        && !skel_lower_collapsed_injection_hit
         && !skel_raw_injection_hit
+        && !skel_raw_collapsed_injection_hit
         && !shadow_secret_hit
     {
         return SanitizeOutcome {
@@ -232,6 +355,19 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
         );
     }
 
+    // Check newline/whitespace-collapsed shadow view to block multi-line split
+    // payloads before `normalize_single_line` or `Vault::context()` reassembles them.
+    if collapsed_ws_injection_hit && let Some(ws) = collapsed_ws.as_deref() {
+        run_injection_rules(
+            ws,
+            SanitizeCategory::PromptInjection,
+            None,
+            &mut blocked,
+            &mut violations,
+            &mut matched_injection_rules,
+        );
+    }
+
     // Check Unicode-whitespace-normalized view (NBSP, ideographic space, en-space, etc.).
     if raw_ws_injection_hit && let Some(ws) = shadow.raw_ws.as_deref() {
         run_injection_rules(
@@ -244,7 +380,7 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
         );
     }
 
-    // Check NFKC + ASCII-whitespace view (fullwidth ASCII/XML, math-bold/italic, etc.).
+    // Check NFKC + ASCII-whitespace views (fullwidth ASCII/XML, math-bold/italic, etc.).
     if nfkc_injection_hit && let Some(nfkc) = shadow.nfkc.as_deref() {
         run_injection_rules(
             nfkc,
@@ -255,10 +391,31 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
             &mut matched_injection_rules,
         );
     }
+    if nfkc_collapsed_injection_hit && let Some(nfkc) = shadow.nfkc_collapsed.as_deref() {
+        run_injection_rules(
+            nfkc,
+            SanitizeCategory::UnicodeSmuggling,
+            Some("UNI-CONFUSABLE-INJ"),
+            &mut blocked,
+            &mut violations,
+            &mut matched_injection_rules,
+        );
+    }
 
-    // Check NFKD combining-mark-stripped + ASCII-whitespace view (combining
+    // Check NFKD combining-mark-stripped + ASCII-whitespace views (combining
     // diacritics like `I\u{0301}gnore` and precomposed accents like `Ígnore`).
     if diacritic_injection_hit && let Some(folded) = shadow.diacritic_folded.as_deref() {
+        run_injection_rules(
+            folded,
+            SanitizeCategory::UnicodeSmuggling,
+            Some("UNI-CONFUSABLE-INJ"),
+            &mut blocked,
+            &mut violations,
+            &mut matched_injection_rules,
+        );
+    }
+    if diacritic_collapsed_injection_hit && let Some(folded) = shadow.diacritic_collapsed.as_deref()
+    {
         run_injection_rules(
             folded,
             SanitizeCategory::UnicodeSmuggling,
@@ -281,8 +438,29 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
             &mut matched_injection_rules,
         );
     }
+    if skel_lower_collapsed_injection_hit && let Some(skel) = shadow.skel_lower_collapsed.as_deref()
+    {
+        run_injection_rules(
+            skel,
+            SanitizeCategory::UnicodeSmuggling,
+            Some("UNI-CONFUSABLE-INJ"),
+            &mut blocked,
+            &mut violations,
+            &mut matched_injection_rules,
+        );
+    }
 
     if skel_raw_injection_hit && let Some(skel) = shadow.skel_raw.as_deref() {
+        run_injection_rules(
+            skel,
+            SanitizeCategory::UnicodeSmuggling,
+            Some("UNI-CONFUSABLE-INJ"),
+            &mut blocked,
+            &mut violations,
+            &mut matched_injection_rules,
+        );
+    }
+    if skel_raw_collapsed_injection_hit && let Some(skel) = shadow.skel_raw_collapsed.as_deref() {
         run_injection_rules(
             skel,
             SanitizeCategory::UnicodeSmuggling,
@@ -301,14 +479,19 @@ pub fn sanitize_text(input: &str) -> SanitizeOutcome {
         (cleaned.into_owned(), 0)
     };
 
-    // Stage 2C: Block & scrub any Unicode-obfuscated credentials (fullwidth,
-    // math-bold, combining diacritics, or Unicode whitespace) that evaded raw
-    // Stage-2B redaction. Runs against post-redaction `sanitized_text` so
-    // normal ASCII secrets in clean multilingual notes are redacted without
-    // false blocks.
-    if shadow_secret_hit && !sanitized_text.is_ascii() {
-        redacted_count +=
-            block_and_scrub_obfuscated_secrets(&mut sanitized_text, &mut blocked, &mut violations);
+    // Stage 2C: Block & scrub any newline-split or Unicode-obfuscated credentials
+    // (newline-collapsed, fullwidth, math-bold, combining diacritics, or Unicode
+    // whitespace) that evaded raw Stage-2B redaction. Runs against post-redaction
+    // `sanitized_text` so normal ASCII secrets in clean multilingual/multi-line
+    // notes are redacted cleanly without false blocks.
+    if collapsed_ws_secret_hit || (shadow_secret_hit && !sanitized_text.is_ascii()) {
+        redacted_count += block_and_scrub_obfuscated_secrets(
+            &mut sanitized_text,
+            collapsed_ws_secret_hit,
+            shadow_secret_hit,
+            &mut blocked,
+            &mut violations,
+        );
     }
 
     // Enforce Additive Invariant: any Block action guarantees blocked = true.
@@ -533,7 +716,7 @@ impl Stage0CharKind {
             Self::BidiOverride => "Unicode bidirectional Trojan Source override character blocked",
             Self::Invisible => "Invisible zero-width or soft-hyphen formatting character stripped",
             Self::NulControl => "NUL byte (0x00) stripped from input",
-            Self::OtherC0Control => "Disallowed C0/DEL control character stripped from input",
+            Self::OtherC0Control => "Disallowed C0/C1/DEL control character stripped from input",
         }
     }
 }
@@ -547,14 +730,20 @@ const fn is_disallowed_ascii_ctrl(b: u8) -> bool {
 const fn classify_stage0_char(ch: char) -> Option<Stage0CharKind> {
     match ch {
         '\u{E0000}'..='\u{E007F}' => Some(Stage0CharKind::TagSmuggle),
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' => {
-            Some(Stage0CharKind::BidiOverride)
-        }
-        '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}'..='\u{2064}' => {
-            Some(Stage0CharKind::Invisible)
-        }
+        '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{061C}' => Some(Stage0CharKind::BidiOverride),
+        '\u{200B}'..='\u{200D}'
+        | '\u{FEFF}'
+        | '\u{00AD}'
+        | '\u{180E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{206A}'..='\u{206F}'
+        | '\u{FFF9}'..='\u{FFFB}' => Some(Stage0CharKind::Invisible),
         '\0' => Some(Stage0CharKind::NulControl),
-        '\x01'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F' | '\x7F' => {
+        '\x01'..='\x08' | '\x0B' | '\x0C' | '\x0E'..='\x1F' | '\x7F' | '\u{0080}'..='\u{009F}' => {
             Some(Stage0CharKind::OtherC0Control)
         }
         _ => None,
@@ -1276,7 +1465,19 @@ const PREFILTER_ENTRIES: &[PrefilterEntry] = &[
         flags: HIT_SECRET,
     },
     PrefilterEntry {
+        literal: "access_key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "access-key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
         literal: "access_token",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "access-token",
         flags: HIT_SECRET,
     },
     PrefilterEntry {
@@ -1284,7 +1485,15 @@ const PREFILTER_ENTRIES: &[PrefilterEntry] = &[
         flags: HIT_SECRET,
     },
     PrefilterEntry {
+        literal: "auth-token",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
         literal: "refresh_token",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "refresh-token",
         flags: HIT_SECRET,
     },
     PrefilterEntry {
@@ -1292,7 +1501,15 @@ const PREFILTER_ENTRIES: &[PrefilterEntry] = &[
         flags: HIT_SECRET,
     },
     PrefilterEntry {
+        literal: "client-secret",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
         literal: "private_key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "private-key",
         flags: HIT_SECRET,
     },
     PrefilterEntry {
@@ -1300,7 +1517,15 @@ const PREFILTER_ENTRIES: &[PrefilterEntry] = &[
         flags: HIT_SECRET,
     },
     PrefilterEntry {
+        literal: "signing-secret",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
         literal: "webhook_secret",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "webhook-secret",
         flags: HIT_SECRET,
     },
     PrefilterEntry {
@@ -1308,7 +1533,31 @@ const PREFILTER_ENTRIES: &[PrefilterEntry] = &[
         flags: HIT_SECRET,
     },
     PrefilterEntry {
+        literal: "encryption-key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
         literal: "master_key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "master-key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "secret_key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "secret-key",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "cio",
+        flags: HIT_SECRET,
+    },
+    PrefilterEntry {
+        literal: "key-",
         flags: HIT_SECRET,
     },
     PrefilterEntry {
@@ -2863,12 +3112,16 @@ fn find_secret_redaction_spans(text: &str) -> Vec<RedactionSpan> {
             .then_with(|| b.end.cmp(&a.end))
     });
 
+    let mut occupied: BTreeMap<usize, usize> = BTreeMap::new();
     let mut accepted: Vec<RedactionSpan> = Vec::with_capacity(candidates.len());
     for cand in candidates {
-        let overlaps = accepted
-            .iter()
-            .any(|acc| cand.start < acc.end && acc.start < cand.end);
-        if !overlaps {
+        let overlaps_prev = occupied
+            .range(..=cand.start)
+            .next_back()
+            .is_some_and(|(_, &prev_end)| prev_end > cand.start);
+        let overlaps_next = occupied.range(cand.start..cand.end).next().is_some();
+        if !overlaps_prev && !overlaps_next {
+            occupied.insert(cand.start, cand.end);
             accepted.push(cand);
         }
     }
@@ -2913,16 +3166,17 @@ fn run_secret_redaction(text: &str, violations: &mut Vec<SanitizeViolation>) -> 
     (out, redacted_count)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ShadowTransform {
     RawWs,
     Nfkc,
     DiacriticFolded,
+    CollapsedWs,
 }
 
 /// Recomputes a shadow view while recording, for each UTF-8 byte of the shadow
 /// string, the `(orig_start, orig_end)` byte span of the originating scalar in
-/// `orig`. Only invoked when a non-ASCII shadow view flagged a secret candidate.
+/// `orig`. Only invoked when a shadow view flagged a secret candidate.
 fn build_shadow_with_origins(
     orig: &str,
     transform: ShadowTransform,
@@ -2931,6 +3185,7 @@ fn build_shadow_with_origins(
     let mut origins = Vec::with_capacity(orig.len());
     let mut src_buf = [0_u8; 4];
     let mut dst_buf = [0_u8; 4];
+    let mut in_ws = false;
 
     for (orig_start, ch) in orig.char_indices() {
         let orig_end = orig_start + ch.len_utf8();
@@ -2961,6 +3216,24 @@ fn build_shadow_with_origins(
                     .map(normalize_whitespace_char)
                 {
                     let encoded = mapped.encode_utf8(&mut dst_buf);
+                    out.push_str(encoded);
+                    for _ in 0..encoded.len() {
+                        origins.push((orig_start, orig_end));
+                    }
+                }
+            }
+            ShadowTransform::CollapsedWs => {
+                if ch.is_whitespace() {
+                    if !in_ws {
+                        out.push(' ');
+                        origins.push((orig_start, orig_end));
+                        in_ws = true;
+                    } else if let Some(last) = origins.last_mut() {
+                        last.1 = orig_end;
+                    }
+                } else {
+                    in_ws = false;
+                    let encoded = ch.encode_utf8(&mut dst_buf);
                     out.push_str(encoded);
                     for _ in 0..encoded.len() {
                         origins.push((orig_start, orig_end));
@@ -3032,19 +3305,30 @@ fn map_shadow_spans_to_orig(
 
 fn block_and_scrub_obfuscated_secrets(
     sanitized_text: &mut String,
+    collapsed_ws_secret_hit: bool,
+    shadow_secret_hit: bool,
     blocked: &mut bool,
     violations: &mut Vec<SanitizeViolation>,
 ) -> usize {
     let mut total_scrubbed = 0_usize;
 
-    for transform in [
+    let transforms = [
         ShadowTransform::RawWs,
         ShadowTransform::Nfkc,
         ShadowTransform::DiacriticFolded,
-    ] {
-        if sanitized_text.is_ascii() {
-            break;
+        ShadowTransform::CollapsedWs,
+    ];
+
+    for transform in transforms {
+        let is_collapsed = transform == ShadowTransform::CollapsedWs;
+        if is_collapsed {
+            if !collapsed_ws_secret_hit {
+                continue;
+            }
+        } else if !shadow_secret_hit || sanitized_text.is_ascii() {
+            continue;
         }
+
         if matches!(transform, ShadowTransform::RawWs)
             && !sanitized_text
                 .chars()
@@ -3069,16 +3353,32 @@ fn block_and_scrub_obfuscated_secrets(
         }
 
         *blocked = true;
+        let (block_rule_id, block_category, block_marker, block_prefix) = if is_collapsed {
+            (
+                "OBF-MULTILINE-SECRET",
+                SanitizeCategory::Secret,
+                "[REDACTED:OBF-MULTILINE-SECRET]",
+                "Multi-line split credential or secret blocked",
+            )
+        } else {
+            (
+                "UNI-OBFUSCATED-SECRET",
+                SanitizeCategory::UnicodeSmuggling,
+                "[REDACTED:UNI-OBFUSCATED-SECRET]",
+                "Unicode-obfuscated credential or secret blocked",
+            )
+        };
+
         let merged = map_shadow_spans_to_orig(sanitized_text, &origins, &spans, transform);
         if merged.is_empty() {
             // Fail-closed fallback: never retain an unmapped obfuscated credential.
             sanitized_text.clear();
-            sanitized_text.push_str("[REDACTED:UNI-OBFUSCATED-SECRET]");
+            sanitized_text.push_str(block_marker);
             violations.push(SanitizeViolation {
-                rule_id: "UNI-OBFUSCATED-SECRET".to_owned(),
-                category: SanitizeCategory::UnicodeSmuggling,
+                rule_id: block_rule_id.to_owned(),
+                category: block_category,
                 action: SanitizeAction::Block,
-                message: "Unicode-obfuscated credential or secret blocked".to_owned(),
+                message: block_prefix.to_owned(),
                 offset: Some(0),
                 length: None,
             });
@@ -3091,14 +3391,14 @@ fn block_and_scrub_obfuscated_secrets(
         for (start, end, rule_id) in merged {
             if start >= cursor && end <= sanitized_text.len() {
                 rebuilt.push_str(&sanitized_text[cursor..start]);
-                rebuilt.push_str("[REDACTED:UNI-OBFUSCATED-SECRET]");
+                rebuilt.push_str(block_marker);
                 cursor = end;
                 total_scrubbed += 1;
                 violations.push(SanitizeViolation {
-                    rule_id: "UNI-OBFUSCATED-SECRET".to_owned(),
-                    category: SanitizeCategory::UnicodeSmuggling,
+                    rule_id: block_rule_id.to_owned(),
+                    category: block_category,
                     action: SanitizeAction::Block,
-                    message: format!("Unicode-obfuscated credential or secret blocked ({rule_id})"),
+                    message: format!("{block_prefix} ({rule_id})"),
                     offset: Some(start),
                     length: Some(end.saturating_sub(start)),
                 });
@@ -3257,5 +3557,58 @@ mod tests {
     #[test]
     fn self_test_passes() {
         assert!(self_test());
+    }
+
+    #[test]
+    fn every_stage2_hint_is_covered_by_stage1_prefilter() {
+        for rule in SECRET_RULE_DEFS {
+            for &hint in rule.hints {
+                let covered = if hint == "://" {
+                    // Credential-bearing URLs are routed via `has_embedded_url_creds`
+                    // so ordinary credential-free links stay on the fast path.
+                    has_embedded_url_creds("https://user:pass@host.example/path")
+                } else if hint == "secret" || hint == "token" {
+                    (scan_prefilter(&format!("{hint}=")) & HIT_SECRET) != 0
+                        && (scan_prefilter(&format!("{hint}:")) & HIT_SECRET) != 0
+                        && (scan_prefilter(&format!("{hint} =")) & HIT_SECRET) != 0
+                        && (scan_prefilter(&format!("{hint}\"")) & HIT_SECRET) != 0
+                        && (scan_prefilter(&format!("{hint}'")) & HIT_SECRET) != 0
+                } else {
+                    (scan_prefilter(hint) & HIT_SECRET) != 0
+                };
+                assert!(
+                    covered,
+                    "Stage-2 secret rule {} hint {:?} is NOT covered by Stage-1 PREFILTER_ENTRIES",
+                    rule.rule_id, hint
+                );
+            }
+        }
+
+        for rule in INJECTION_RULE_DEFS {
+            for &hint in rule.hints {
+                let covered = if hint == "the user" {
+                    [
+                        "tell the user",
+                        "inform the user",
+                        "alert the user",
+                        "notify the user",
+                        "mention to the user",
+                        "from the user",
+                        "telling the user",
+                        "informing the user",
+                        "notifying the user",
+                    ]
+                    .iter()
+                    .all(|phrase| (scan_prefilter(phrase) & HIT_INJECTION) != 0)
+                } else {
+                    (scan_prefilter(&format!("{hint} ")) & HIT_INJECTION) != 0
+                };
+                assert!(
+                    covered,
+                    "Stage-2 injection rule {} hint {:?} is NOT covered by Stage-1 PREFILTER_ENTRIES",
+                    rule.rule_id, hint
+                );
+            }
+        }
     }
 }

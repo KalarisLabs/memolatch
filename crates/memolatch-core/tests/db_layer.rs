@@ -687,6 +687,9 @@ fn audit_ledger_sha256_hash_chain_verification_and_tamper_detection() {
         "claude-code",
         GENESIS_PREV_HASH,
         expected_payload_1,
+        "mem_1",
+        "",
+        "",
     ] {
         manual.update(format!("{}:{field}\n", field.len()).as_bytes());
     }
@@ -701,6 +704,9 @@ fn audit_ledger_sha256_hash_chain_verification_and_tamper_detection() {
             "claude-code",
             GENESIS_PREV_HASH,
             expected_payload_1,
+            "mem_1",
+            None,
+            None,
         )
     );
 
@@ -1387,4 +1393,169 @@ fn session_confirmations_dedup_same_session_and_offset_expires_normalized() {
         .expect("hist search");
     assert_eq!(hist_hits.len(), 1);
     assert_eq!(hist_hits[0].effective_freshness, Freshness::Expired);
+}
+
+#[test]
+fn audit_ledger_tamper_detection_covers_target_orchestrator_session_and_empty_sha256() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db = IndexDb::open_read_write(&dir.path().join("index.sqlite")).expect("open");
+
+    let e1 = db
+        .append_audit(
+            "2026-12-24T12:00:00Z",
+            "save",
+            "claude-code",
+            &json!({
+                "target_id": "mem_target_1",
+                "orchestrator": "orch-alpha",
+                "session_id": "sess-1"
+            }),
+        )
+        .expect("append");
+    assert_eq!(e1.seq, 1);
+    assert_eq!(db.verify_audit_chain().expect("intact"), (1, true));
+
+    // Tamper target_id -> MUST fail verify_audit_chain.
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET target_id = 'mem_spoofed' WHERE seq = 1",
+            [],
+        )
+        .expect("tamper target_id");
+    assert_eq!(
+        db.verify_audit_chain().expect("tampered target"),
+        (1, false)
+    );
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET target_id = 'mem_target_1' WHERE seq = 1",
+            [],
+        )
+        .expect("restore target_id");
+    assert_eq!(db.verify_audit_chain().expect("restored target"), (1, true));
+
+    // Tamper orchestrator -> MUST fail verify_audit_chain.
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET orchestrator = 'orch-evil' WHERE seq = 1",
+            [],
+        )
+        .expect("tamper orchestrator");
+    assert_eq!(
+        db.verify_audit_chain().expect("tampered orchestrator"),
+        (1, false)
+    );
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET orchestrator = 'orch-alpha' WHERE seq = 1",
+            [],
+        )
+        .expect("restore orchestrator");
+    assert_eq!(
+        db.verify_audit_chain().expect("restored orchestrator"),
+        (1, true)
+    );
+
+    // Tamper session_id -> MUST fail verify_audit_chain.
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET session_id = 'sess-spoof' WHERE seq = 1",
+            [],
+        )
+        .expect("tamper session_id");
+    assert_eq!(
+        db.verify_audit_chain().expect("tampered session_id"),
+        (1, false)
+    );
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET session_id = 'sess-1' WHERE seq = 1",
+            [],
+        )
+        .expect("restore session_id");
+    assert_eq!(
+        db.verify_audit_chain().expect("restored session_id"),
+        (1, true)
+    );
+
+    // Clear payload_sha256 -> MUST fail verify_audit_chain.
+    db.connection()
+        .execute(
+            "UPDATE audit_ledger SET payload_sha256 = '' WHERE seq = 1",
+            [],
+        )
+        .expect("clear payload_sha256");
+    assert_eq!(
+        db.verify_audit_chain().expect("empty payload_sha256"),
+        (1, false)
+    );
+}
+
+#[test]
+fn recall_limit_fts_token_len_and_lineage_depth_caps() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut db = IndexDb::open_read_write(&dir.path().join("index.sqlite")).expect("open");
+
+    // Insert 270 memories and verify RecallQuery::limit is capped at <= 256.
+    let entries: Vec<_> = (0..270)
+        .map(|i| {
+            sample_memory(
+                &format!("mem_cap_{i:04}"),
+                Scope::Global,
+                Lane::B,
+                &format!("Captest entry {i}"),
+                "Common captest keyword for limit bound testing.",
+            )
+        })
+        .collect();
+    db.upsert_memories_batch(&entries).expect("batch upsert");
+
+    let fts_hits = db
+        .search_fts(&RecallQuery {
+            query: "captest".to_string(),
+            limit: 1000,
+            ..RecallQuery::default()
+        })
+        .expect("fts search");
+    assert_eq!(fts_hits.len(), 256);
+
+    let fallback_hits = db
+        .search_fts(&RecallQuery {
+            query: String::new(),
+            limit: 1000,
+            ..RecallQuery::default()
+        })
+        .expect("fallback search");
+    assert_eq!(fallback_hits.len(), 256);
+
+    // Huge single token (>128 bytes) and many tokens (>32) must not error or stall.
+    let long_token = "a".repeat(512);
+    let many_tokens = (0..80)
+        .map(|i| format!("tok{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = db
+        .search_fts(&RecallQuery {
+            query: format!("{long_token} {many_tokens}"),
+            limit: 10,
+            ..RecallQuery::default()
+        })
+        .expect("long/many tokens must succeed safely");
+
+    // Build a 70-node linear lineage chain and verify recursive descendants stop at depth <= 64.
+    for i in 0..70 {
+        db.add_lineage_edge(&LineageEdge {
+            from_id: format!("chain_{i:03}"),
+            to_id: format!("chain_{:03}", i + 1),
+            relation: LineageRelation::Grounds,
+            created_at: "2026-12-24T12:00:00Z".to_string(),
+        })
+        .expect("add chain edge");
+    }
+    let descendants = db
+        .get_descendants_recursive("chain_000")
+        .expect("descendants");
+    assert_eq!(descendants.len(), 64);
+    assert!(descendants.contains(&"chain_064".to_string()));
+    assert!(!descendants.contains(&"chain_065".to_string()));
 }

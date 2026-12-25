@@ -37,6 +37,15 @@ pub const HOOK_DEDUP_MAX_ROWS: usize = 256;
 /// Maximum number of FTS5 tokens extracted from a single recall query.
 const MAX_FTS_TOKENS: usize = 32;
 
+/// Maximum byte length of a single FTS5 token extracted from a recall query.
+const MAX_FTS_TOKEN_LEN: usize = 128;
+
+/// Maximum number of recall hits returned by a single query.
+const MAX_RECALL_LIMIT: usize = 256;
+
+/// Maximum traversal depth for lineage cycle checks and recursive descendant queries.
+const MAX_LINEAGE_DEPTH: usize = 64;
+
 /// Cached metadata for a single Obsidian Markdown file in the vault, enabling
 /// stat-first incremental sync without re-hashing unchanged files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +410,7 @@ impl IndexDb {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            crate::git::create_dir_all_secure(parent)?;
         }
         let conn = Connection::open_with_flags(
             db_path,
@@ -409,6 +418,7 @@ impl IndexDb {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        crate::git::set_file_mode_0600(db_path)?;
         // ORDER MATTERS: busy_timeout MUST precede any journal_mode = WAL write.
         conn.execute_batch(
             "PRAGMA busy_timeout = 15000;
@@ -423,6 +433,11 @@ impl IndexDb {
         let current_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         if !current_mode.eq_ignore_ascii_case("wal") {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = crate::git::set_file_mode_0600(Path::new(&sidecar));
         }
 
         let version_ok = conn
@@ -1334,6 +1349,7 @@ impl IndexDb {
     }
 
     fn run_fts_query(&self, query: &RecallQuery, fts_expr: &str) -> Result<Vec<RecallHit>> {
+        let capped_limit = query.limit.min(MAX_RECALL_LIMIT);
         let mut sql = format!(
             "SELECT {MEMORY_SELECT_COLS},
                     bm25(memories_fts, 10.0, 5.0, 2.0, 1.0) AS rank_bm25,
@@ -1345,7 +1361,7 @@ impl IndexDb {
         let mut params: Vec<SqlValue> = vec![SqlValue::Text(fts_expr.to_string())];
         append_recall_filters(&mut sql, &mut params, query);
 
-        let fetch_limit = i64::try_from(query.limit.saturating_mul(4).max(64)).unwrap_or(64);
+        let fetch_limit = i64::try_from(capped_limit.saturating_mul(4).max(64)).unwrap_or(64);
         sql.push_str(" ORDER BY rank_bm25 ASC, m.ingested_at DESC, m.id ASC LIMIT ?");
         params.push(SqlValue::Integer(fetch_limit));
 
@@ -1382,16 +1398,17 @@ impl IndexDb {
             });
         }
 
-        sort_and_truncate_hits(&mut scored, query.limit);
+        sort_and_truncate_hits(&mut scored, capped_limit);
         Ok(scored)
     }
 
     fn search_empty_fallback(&self, query: &RecallQuery) -> Result<Vec<RecallHit>> {
+        let capped_limit = query.limit.min(MAX_RECALL_LIMIT);
         let mut sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE 1 = 1");
         let mut params: Vec<SqlValue> = Vec::new();
         append_recall_filters(&mut sql, &mut params, query);
 
-        let fetch_limit = i64::try_from(query.limit.saturating_mul(4).max(64)).unwrap_or(64);
+        let fetch_limit = i64::try_from(capped_limit.saturating_mul(4).max(64)).unwrap_or(64);
         sql.push_str(" ORDER BY m.ingested_at DESC, m.id ASC LIMIT ?");
         params.push(SqlValue::Integer(fetch_limit));
 
@@ -1424,7 +1441,7 @@ impl IndexDb {
             });
         }
 
-        sort_and_truncate_hits(&mut scored, query.limit);
+        sort_and_truncate_hits(&mut scored, capped_limit);
         Ok(scored)
     }
 
@@ -1453,14 +1470,16 @@ impl IndexDb {
     /// - contiguous sequence numbers (`1, 2, ...`)
     /// - `prev_hash` linkage from [`GENESIS_PREV_HASH`]
     /// - every row's [`compute_audit_entry_hash`] covering `(seq, timestamp_utc,
-    ///   event_type, harness, prev_hash, payload_json)`
-    /// - every row's `payload_sha256` digest
+    ///   event_type, harness, prev_hash, payload_json, target_id, orchestrator,
+    ///   session_id)`
+    /// - every row's non-empty `payload_sha256` digest
     ///
     /// Returns `(entry_count, chain_valid)`.
     pub fn verify_audit_chain(&self) -> Result<(usize, bool)> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, timestamp_utc, event_type, harness, payload_json,
-                    prev_hash, entry_hash, payload_sha256
+                    prev_hash, entry_hash, payload_sha256,
+                    target_id, orchestrator, session_id
              FROM audit_ledger
              ORDER BY seq ASC",
         )?;
@@ -1473,6 +1492,9 @@ impl IndexDb {
             let prev_hash: String = row.get(5)?;
             let entry_hash: String = row.get(6)?;
             let payload_sha256: String = row.get(7)?;
+            let target_id: String = row.get(8)?;
+            let orchestrator: Option<String> = row.get(9)?;
+            let session_id: Option<String> = row.get(10)?;
             Ok((
                 seq,
                 timestamp_utc,
@@ -1482,6 +1504,9 @@ impl IndexDb {
                 prev_hash,
                 entry_hash,
                 payload_sha256,
+                target_id,
+                orchestrator,
+                session_id,
             ))
         })?;
 
@@ -1500,6 +1525,9 @@ impl IndexDb {
                 prev_hash,
                 entry_hash,
                 payload_sha256,
+                target_id,
+                orchestrator,
+                session_id,
             ) = row?;
             count += 1;
             if seq != expected_seq || prev_hash != expected_prev {
@@ -1512,11 +1540,14 @@ impl IndexDb {
                 &harness,
                 &prev_hash,
                 &payload_json,
+                &target_id,
+                orchestrator.as_deref(),
+                session_id.as_deref(),
             );
             if computed_entry_hash != entry_hash {
                 valid = false;
             }
-            if !payload_sha256.is_empty() && sha256_hex(payload_json.as_bytes()) != payload_sha256 {
+            if payload_sha256.is_empty() || sha256_hex(payload_json.as_bytes()) != payload_sha256 {
                 valid = false;
             }
             expected_prev = entry_hash;
@@ -1905,12 +1936,15 @@ fn validate_single_edge_in_conn(
     }
 
     let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     visited.insert(edge.to_id.clone());
-    queue.push_back(edge.to_id.clone());
+    queue.push_back((edge.to_id.clone(), 1));
 
     let mut stmt = conn.prepare("SELECT to_id FROM lineage_edges WHERE from_id = ?1")?;
-    while let Some(current) = queue.pop_front() {
+    while let Some((current, depth)) = queue.pop_front() {
+        if depth >= MAX_LINEAGE_DEPTH {
+            continue;
+        }
         let neighbors = stmt.query_map([&current], |row| row.get::<_, String>(0))?;
         for next_res in neighbors {
             let next = next_res?;
@@ -1921,7 +1955,7 @@ fn validate_single_edge_in_conn(
                 )));
             }
             if visited.insert(next.clone()) {
-                queue.push_back(next);
+                queue.push_back((next, depth + 1));
             }
         }
         for pending in extra_edges {
@@ -1933,7 +1967,7 @@ fn validate_single_edge_in_conn(
                     )));
                 }
                 if visited.insert(pending.to_id.clone()) {
-                    queue.push_back(pending.to_id.clone());
+                    queue.push_back((pending.to_id.clone(), depth + 1));
                 }
             }
         }
@@ -2077,12 +2111,14 @@ fn row_to_memory_entry(row: &Row<'_>) -> rusqlite::Result<Result<MemoryEntry>> {
 }
 
 fn get_descendants_with_conn(conn: &Connection, start_id: &str) -> Result<Vec<String>> {
+    let max_depth = i64::try_from(MAX_LINEAGE_DEPTH).unwrap_or(64);
     let mut stmt = conn.prepare(
-        "WITH RECURSIVE descendants(id) AS (
+        "WITH RECURSIVE descendants(id, depth) AS (
              SELECT CASE
                         WHEN relation = 'grounds' AND from_id = ?1 THEN to_id
                         WHEN relation = 'derived_from' AND to_id = ?1 THEN from_id
-                    END
+                    END,
+                    1
              FROM lineage_edges
              WHERE (relation = 'grounds' AND from_id = ?1)
                 OR (relation = 'derived_from' AND to_id = ?1)
@@ -2090,22 +2126,52 @@ fn get_descendants_with_conn(conn: &Connection, start_id: &str) -> Result<Vec<St
              SELECT CASE
                         WHEN e.relation = 'grounds' AND e.from_id = d.id THEN e.to_id
                         WHEN e.relation = 'derived_from' AND e.to_id = d.id THEN e.from_id
-                    END
+                    END,
+                    d.depth + 1
              FROM lineage_edges e
              JOIN descendants d
                ON (e.relation = 'grounds' AND e.from_id = d.id)
                OR (e.relation = 'derived_from' AND e.to_id = d.id)
+             WHERE d.depth < ?2
          )
-         SELECT id FROM descendants
+         SELECT DISTINCT id FROM descendants
          WHERE id IS NOT NULL AND id != ?1
          ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map([start_id], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map(rusqlite::params![start_id, max_depth], |row| {
+        row.get::<_, String>(0)
+    })?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
     }
     Ok(out)
+}
+
+pub(crate) fn canonicalize_json_string(value: &serde_json::Value) -> Result<String> {
+    let canonical = canonicalize_json(value);
+    Ok(serde_json::to_string(&canonical)?)
+}
+
+pub(crate) fn extract_audit_fields(
+    payload: &serde_json::Value,
+) -> (String, Option<String>, Option<String>) {
+    let target_id = payload
+        .get("target_id")
+        .or_else(|| payload.get("id"))
+        .or_else(|| payload.get("ref_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let orchestrator = payload
+        .get("orchestrator")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    let session_id = payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    (target_id, orchestrator, session_id)
 }
 
 fn append_audit_in_tx(
@@ -2115,9 +2181,9 @@ fn append_audit_in_tx(
     harness: &str,
     payload: &serde_json::Value,
 ) -> Result<AuditLedgerEntry> {
-    let canonical_payload = canonicalize_json(payload);
-    let payload_json = serde_json::to_string(&canonical_payload)?;
+    let payload_json = canonicalize_json_string(payload)?;
     let payload_sha256 = sha256_hex(payload_json.as_bytes());
+    let (target_id, orchestrator, session_id) = extract_audit_fields(payload);
 
     let (seq, prev_hash) = match tx
         .query_row(
@@ -2138,23 +2204,10 @@ fn append_audit_in_tx(
         harness,
         &prev_hash,
         &payload_json,
+        &target_id,
+        orchestrator.as_deref(),
+        session_id.as_deref(),
     );
-
-    let target_id = payload
-        .get("target_id")
-        .or_else(|| payload.get("id"))
-        .or_else(|| payload.get("ref_id"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let orchestrator = payload
-        .get("orchestrator")
-        .and_then(serde_json::Value::as_str)
-        .map(ToString::to_string);
-    let session_id = payload
-        .get("session_id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToString::to_string);
 
     tx.execute(
         "INSERT INTO audit_ledger (
@@ -2285,12 +2338,17 @@ fn extract_fts_tokens(raw: &str) -> Vec<String> {
 
     for ch in raw.chars() {
         if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':') {
-            current.push(ch);
+            if current.len().saturating_add(ch.len_utf8()) <= MAX_FTS_TOKEN_LEN {
+                current.push(ch);
+            }
         } else if !current.is_empty() {
             flush(&mut current, &mut tokens, &mut seen);
+            if tokens.len() >= MAX_FTS_TOKENS {
+                break;
+            }
         }
     }
-    if !current.is_empty() {
+    if !current.is_empty() && tokens.len() < MAX_FTS_TOKENS {
         flush(&mut current, &mut tokens, &mut seen);
     }
 
@@ -2386,7 +2444,9 @@ fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
 ///
 /// Uses unambiguous length-prefixed framing over all immutable ledger fields:
 /// `memolatch:audit:v1\0` followed by `<byte_len>:<utf8_bytes>\n` for each of
-/// `seq`, `timestamp_utc`, `event_type`, `harness`, `prev_hash`, and `payload_json`.
+/// `seq`, `timestamp_utc`, `event_type`, `harness`, `prev_hash`, `payload_json`,
+/// `target_id`, `orchestrator`, and `session_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_audit_entry_hash(
     seq: i64,
     timestamp_utc: &str,
@@ -2394,10 +2454,15 @@ pub fn compute_audit_entry_hash(
     harness: &str,
     prev_hash: &str,
     payload_json: &str,
+    target_id: &str,
+    orchestrator: Option<&str>,
+    session_id: Option<&str>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"memolatch:audit:v1\0");
     let seq_str = seq.to_string();
+    let orch_str = orchestrator.unwrap_or("");
+    let sess_str = session_id.unwrap_or("");
     for field in [
         seq_str.as_str(),
         timestamp_utc,
@@ -2405,6 +2470,9 @@ pub fn compute_audit_entry_hash(
         harness,
         prev_hash,
         payload_json,
+        target_id,
+        orch_str,
+        sess_str,
     ] {
         let len_str = field.len().to_string();
         hasher.update(len_str.as_bytes());

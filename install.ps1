@@ -45,21 +45,53 @@ $BaseUrl = if ($Version -eq 'latest') {
 $TmpDir = Join-Path ([IO.Path]::GetTempPath()) ("memolatch-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
+function Invoke-HttpsDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile
+    )
+    if (-not $Uri.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing non-HTTPS download URI: $Uri"
+    }
+    $response = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -PassThru
+    $finalUri = $null
+    if ($response -and $response.PSObject.Properties['BaseResponse'] -and $response.BaseResponse) {
+        $base = $response.BaseResponse
+        if ($base.PSObject.Properties['ResponseUri'] -and $base.ResponseUri) {
+            $finalUri = $base.ResponseUri
+        } elseif (
+            $base.PSObject.Properties['RequestMessage'] -and
+            $base.RequestMessage -and
+            $base.RequestMessage.PSObject.Properties['RequestUri'] -and
+            $base.RequestMessage.RequestUri
+        ) {
+            $finalUri = $base.RequestMessage.RequestUri
+        }
+    }
+    if (-not $finalUri -or -not $finalUri.Scheme.Equals('https', [StringComparison]::OrdinalIgnoreCase)) {
+        if (Test-Path -Path $OutFile) {
+            Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+        }
+        $reported = if ($finalUri) { $finalUri.AbsoluteUri } else { '<unknown>' }
+        throw "Refusing insecure redirect target (expected https://): $reported"
+    }
+}
+
 try {
     $ArchivePath = Join-Path $TmpDir $Archive
     $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
 
     Write-Host "Downloading MemoLatch ($Target, $Version)..."
     try {
-        Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath -UseBasicParsing
+        Invoke-HttpsDownload -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
     } catch {
-        throw "Failed to download $BaseUrl/$Archive. If no binary release exists yet, build from source with: cargo install --git https://github.com/$Repo --locked memolatch-cli"
+        throw "Failed to download $BaseUrl/$Archive ($($_.Exception.Message)). If no binary release exists yet, build from source with: cargo install --git https://github.com/$Repo --locked memolatch-cli"
     }
 
     try {
-        Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+        Invoke-HttpsDownload -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
     } catch {
-        throw "Failed to download $BaseUrl/SHA256SUMS.txt — refusing to install unverified binary."
+        throw "Failed to download $BaseUrl/SHA256SUMS.txt ($($_.Exception.Message)) — refusing to install unverified binary."
     }
 
     $ExpectedHash = $null
@@ -89,18 +121,52 @@ try {
     }
     Write-Host "Verified SHA-256 checksum ($ActualHash)."
 
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $ExtractDir = Join-Path $TmpDir 'extract'
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+    New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+    $ExtractedBin = Join-Path $ExtractDir 'memolatch.exe'
 
-    $BinFile = Get-ChildItem -Path $ExtractDir -Filter 'memolatch.exe' -Recurse -File | Select-Object -First 1
-    if (-not $BinFile) {
-        throw "Extracted archive did not contain 'memolatch.exe'."
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $targetEntry = $null
+        foreach ($entry in $zip.Entries) {
+            $entryName = $entry.FullName
+            if (
+                $entryName.StartsWith('/') -or
+                $entryName.StartsWith('\') -or
+                ($entryName -match '^[A-Za-z]:') -or
+                $entryName.Contains('..')
+            ) {
+                throw "Refusing to extract archive with unsafe path entry: $entryName"
+            }
+            if (
+                -not $entryName.EndsWith('/') -and
+                -not $entryName.EndsWith('\') -and
+                $entry.Name.Equals('memolatch.exe', [StringComparison]::OrdinalIgnoreCase)
+            ) {
+                if (-not $targetEntry) {
+                    $targetEntry = $entry
+                }
+            }
+        }
+        if (-not $targetEntry) {
+            throw "Archive did not contain 'memolatch.exe'."
+        }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($targetEntry, $ExtractedBin, $true)
+    } finally {
+        $zip.Dispose()
+    }
+
+    $FullExtractRoot = [IO.Path]::GetFullPath($ExtractDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $FullExtractedBin = [IO.Path]::GetFullPath($ExtractedBin)
+    if (-not $FullExtractedBin.StartsWith($FullExtractRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Extracted binary path escaped temporary directory."
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $DestPath = Join-Path $InstallDir 'memolatch.exe'
     $TmpDest = Join-Path $InstallDir (".memolatch.tmp." + [Guid]::NewGuid().ToString('N') + ".exe")
-    Copy-Item -Path $BinFile.FullName -Destination $TmpDest -Force
+    Copy-Item -Path $ExtractedBin -Destination $TmpDest -Force
     Move-Item -Path $TmpDest -Destination $DestPath -Force
 
     # Add $InstallDir to user PATH idempotently while preserving REG_EXPAND_SZ (%VAR% entries)

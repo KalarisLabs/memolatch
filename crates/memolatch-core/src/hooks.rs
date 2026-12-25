@@ -685,11 +685,23 @@ fn resolve_effective_cwd(input: &HookInput, env: &OsEnv) -> Option<PathBuf> {
         .clone()
         .or_else(|| input.workspace_roots.first().cloned())
         .or_else(|| env.claude_project_dir.clone())?;
+    if is_unsafe_raw_path(&candidate) {
+        return None;
+    }
     if candidate.exists() {
         Some(candidate)
     } else {
         None
     }
+}
+
+fn is_unsafe_raw_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.is_empty()
+        || raw.contains('\0')
+        || raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || raw.starts_with("\\??\\")
 }
 
 fn resolve_effective_session_id(input: &HookInput, env: &OsEnv) -> Option<String> {
@@ -1029,7 +1041,9 @@ fn extract_stop_summary(input: &HookInput, env: &OsEnv) -> Option<String> {
 }
 
 fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<PathBuf> {
-    if candidate.to_string_lossy().contains('\0') {
+    // Reject Windows UNC/device prefixes (`\\`, `//`, `\??\`) and NUL bytes
+    // BEFORE any `exists()` or `canonicalize()` call to prevent SMB/NTLMv2 leaks.
+    if is_unsafe_raw_path(candidate) {
         return None;
     }
     if candidate
@@ -1038,8 +1052,14 @@ fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<Path
     {
         return None;
     }
+    if !is_allowed_transcript_filename(candidate) {
+        return None;
+    }
 
     let canonical = fs::canonicalize(candidate).ok()?;
+    if !is_allowed_transcript_filename(&canonical) {
+        return None;
+    }
     if !fs::metadata(&canonical).ok()?.is_file() {
         return None;
     }
@@ -1047,6 +1067,7 @@ fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<Path
         return None;
     }
 
+    let canon_home = fs::canonicalize(&env.home).ok();
     let mut allowed_roots = vec![
         env.home.join(".claude"),
         env.home.join(".codex"),
@@ -1077,7 +1098,12 @@ fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<Path
     allowed_roots.extend(env.codex_homes());
 
     for root in allowed_roots {
+        if is_unsafe_raw_path(&root) {
+            continue;
+        }
         if let Ok(canon_root) = fs::canonicalize(&root)
+            && canon_root.parent().is_some()
+            && canon_home.as_ref().is_none_or(|h| h != &canon_root)
             && !has_sensitive_path_component(&canon_root)
             && canonical != canon_root
             && canonical.starts_with(&canon_root)
@@ -1087,6 +1113,31 @@ fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<Path
     }
 
     None
+}
+
+fn is_allowed_transcript_filename(path: &Path) -> bool {
+    const DENIED_EXACT: &[&str] = &["hosts.json", "config.toml", "settings.json", "mcp.json"];
+    const DENIED_SUBSTRINGS: &[&str] = &[
+        "auth", "cred", "secret", "token", "oauth", ".env", ".pem", ".key",
+    ];
+
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    if !matches!(ext_lower.as_str(), "jsonl" | "json" | "md" | "txt" | "log") {
+        return false;
+    }
+
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    if DENIED_EXACT.contains(&lower.as_str()) {
+        return false;
+    }
+
+    !DENIED_SUBSTRINGS.iter().any(|pat| lower.contains(pat))
 }
 
 fn has_sensitive_path_component(path: &Path) -> bool {
@@ -1110,7 +1161,11 @@ fn has_sensitive_path_component(path: &Path) -> bool {
 
 fn read_bounded_tail_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
     if len == 0 {
         return None;
     }

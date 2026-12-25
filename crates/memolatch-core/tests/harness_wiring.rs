@@ -1170,7 +1170,7 @@ commands = ["format"]
     );
 
     let win_bin = PathBuf::from(r"C:\Program Files\MemoLatch\memolatch.exe");
-    let cmd = format_hook_command(&win_bin, "session-start", HarnessId::ClaudeCode);
+    let cmd = format_hook_command(&win_bin, "session-start", HarnessId::ClaudeCode).unwrap();
     assert_eq!(
         cmd,
         r#""C:\Program Files\MemoLatch\memolatch.exe" hook session-start --harness claude-code"#
@@ -1331,7 +1331,8 @@ fn devin_config_dir_detection_wiring_and_uninstall() {
 fn posix_single_quoting_prevents_dollar_and_backtick_expansion() {
     // Test POSIX single-quoting deterministically on ALL OSes (Linux, macOS, Windows)
     let tricky = PathBuf::from("/tmp/dir$HOME_test (1)/o'brien/`id`/memolatch");
-    let cmd = format_hook_command_for_os(&tricky, "session-start", HarnessId::ClaudeCode, false);
+    let cmd =
+        format_hook_command_for_os(&tricky, "session-start", HarnessId::ClaudeCode, false).unwrap();
     assert_eq!(
         cmd,
         "'/tmp/dir$HOME_test (1)/o'\\''brien/`id`/memolatch' hook session-start --harness claude-code"
@@ -1345,7 +1346,8 @@ fn posix_single_quoting_prevents_dollar_and_backtick_expansion() {
     // Test Windows double-quoting deterministically on ALL OSes too
     let win_tricky = PathBuf::from(r"C:\Program Files (x86)\MemoLatch\memolatch.exe");
     let win_cmd =
-        format_hook_command_for_os(&win_tricky, "session-start", HarnessId::ClaudeCode, true);
+        format_hook_command_for_os(&win_tricky, "session-start", HarnessId::ClaudeCode, true)
+            .unwrap();
     assert_eq!(
         win_cmd,
         r#""C:\Program Files (x86)\MemoLatch\memolatch.exe" hook session-start --harness claude-code"#
@@ -1371,7 +1373,7 @@ fn posix_single_quoting_prevents_dollar_and_backtick_expansion() {
         perms.set_mode(0o755);
         fs::set_permissions(&bin, perms).unwrap();
 
-        let shell_cmd = format_hook_command(&bin, "post-tool", HarnessId::ClaudeCode);
+        let shell_cmd = format_hook_command(&bin, "post-tool", HarnessId::ClaudeCode).unwrap();
         let output = Command::new("/bin/sh")
             .arg("-c")
             .arg(&shell_cmd)
@@ -1501,4 +1503,280 @@ fn uninstall_skips_symlinks_on_rules_hooks_policy_and_skills_registry() {
     assert!(outside_hooks.is_file());
     assert!(outside_policy.is_file());
     assert!(outside_skills_reg.is_file());
+}
+
+#[test]
+fn discover_t3_provider_dirs_and_auto_adopt_reject_unconfined_paths() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("outside");
+    let vault = home.join(".memolatch");
+    let valid_t3_claude = home.join(".t3/profiles/valid-claude");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&valid_t3_claude).unwrap();
+    fs::create_dir_all(home.join(".t3")).unwrap();
+
+    // Poisoned ~/.t3/settings.json trying to point claudeConfigDir / codexHome at `/`,
+    // `$HOME`, the vault root, an outside directory, and a Windows UNC path.
+    fs::write(
+        home.join(".t3/settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "badRoot": { "claudeConfigDir": "/" },
+            "badHome": { "claude_config_dir": home.to_string_lossy() },
+            "badUnc": { "CLAUDE_CONFIG_DIR": r"\\attacker\share\claude" },
+            "badVault": { "codexHome": vault.to_string_lossy() },
+            "badOutside": { "codex_home": outside.to_string_lossy() },
+            "goodProfile": { "claudeConfigDir": valid_t3_claude.to_string_lossy() }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut env = OsEnv::for_test(home.clone());
+    let claude_dirs = env.claude_config_dirs();
+    assert!(
+        claude_dirs.contains(&valid_t3_claude),
+        "legitimate confined T3 subdir should still be discovered"
+    );
+    assert!(!claude_dirs.contains(&PathBuf::from("/")));
+    assert!(!claude_dirs.contains(&home));
+    assert!(!claude_dirs.contains(&PathBuf::from(r"\\attacker\share\claude")));
+
+    let codex_dirs = env.codex_homes();
+    assert!(!codex_dirs.contains(&vault));
+    assert!(!codex_dirs.contains(&outside));
+
+    let detected = detect_installed_harnesses(&env);
+    if let Some(claude_det) = detected.iter().find(|d| d.id == HarnessId::ClaudeCode) {
+        assert_eq!(claude_det.config_dir, valid_t3_claude);
+        assert_eq!(claude_det.extra_config_dirs, Vec::<PathBuf>::new());
+    } else {
+        panic!("expected valid confined T3 claude dir to be detected");
+    }
+    assert!(
+        !detected.iter().any(|d| d.id == HarnessId::Codex),
+        "poisoned codex dirs must not be detected"
+    );
+
+    // auto_adopt_new_harnesses must ignore unconfined custom env overrides (/, $HOME, outside, vault)
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+    for bad_dir in [
+        PathBuf::from("/"),
+        home.clone(),
+        outside.clone(),
+        vault.clone(),
+    ] {
+        env.claude_config_dir = Some(bad_dir);
+        let _ = auto_adopt_new_harnesses(&env, &vault, &bin).unwrap();
+    }
+    assert!(!outside.join("settings.json").exists());
+    assert!(!outside.join("CLAUDE.md").exists());
+    assert!(!home.join("settings.json").exists());
+    assert!(!vault.join("settings.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn patch_and_uninstall_reject_symlinked_parent_directories() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    fs::create_dir_all(&vault).unwrap();
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+
+    let outside_claude = tmp.path().join("outside-claude");
+    let outside_codex = tmp.path().join("outside-codex");
+    let outside_gemini = tmp.path().join("outside-gemini");
+    let outside_kalki = tmp.path().join("outside-kalki");
+    for d in [
+        &outside_claude,
+        &outside_codex,
+        &outside_gemini,
+        &outside_kalki,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::create_dir_all(outside_gemini.join("config")).unwrap();
+    fs::create_dir_all(outside_claude.join("skills/memolatch")).unwrap();
+
+    fs::write(outside_claude.join("settings.json"), "{\"user\":true}\n").unwrap();
+    fs::write(
+        outside_claude.join("CLAUDE.md"),
+        format!("{RULES_START_MARKER}\nkeep\n{RULES_END_MARKER}\n"),
+    )
+    .unwrap();
+    fs::write(
+        outside_claude.join("skills/memolatch/SKILL.md"),
+        "keep-skill\n",
+    )
+    .unwrap();
+    fs::write(outside_codex.join("config.toml"), "model = \"gpt\"\n").unwrap();
+    fs::write(
+        outside_gemini.join("config/skills.json"),
+        "{\"skillPaths\":[\"~/.agents/skills\"]}\n",
+    )
+    .unwrap();
+    fs::write(
+        outside_kalki.join("policy.toml"),
+        "[[rules]]\nid = \"allow-memolatch\"\n",
+    )
+    .unwrap();
+
+    // Symlink parent harness directories under $HOME / ~/.config to outside locations
+    fs::create_dir_all(home.join(".config")).unwrap();
+    symlink(&outside_claude, home.join(".claude")).unwrap();
+    symlink(&outside_codex, home.join(".codex")).unwrap();
+    symlink(&outside_gemini, home.join(".gemini")).unwrap();
+    symlink(&outside_kalki, home.join(".config/kalki")).unwrap();
+
+    let env = OsEnv::for_test(home.clone());
+
+    // 1. patch_hooks_json, patch_rules_file, patch_codex_config_toml, patch_antigravity_skills_json,
+    //    and patch_kalki_policy_toml must ALL reject symlinked parent directories with PathTraversal!
+    for target in [
+        HarnessId::ClaudeCode,
+        HarnessId::Codex,
+        HarnessId::Antigravity,
+        HarnessId::Kalki,
+    ] {
+        let err = connect_harnesses(&env, &vault, &bin, &[target]).unwrap_err();
+        assert!(
+            matches!(err, MemolatchError::PathTraversal(_)),
+            "expected PathTraversal for symlinked parent dir on {target}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(outside_claude.join("settings.json")).unwrap(),
+        "{\"user\":true}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside_codex.join("config.toml")).unwrap(),
+        "model = \"gpt\"\n"
+    );
+
+    // 2. uninstall_* helpers must also reject symlinked parent directories and leave outside files intact!
+    let manifest = ManagedManifest {
+        schema_version: 1,
+        files: vec![
+            ManagedFileEntry {
+                path: home.join(".claude/skills/memolatch/SKILL.md"),
+                kind: ManagedKind::SkillFile,
+                harness: Some(HarnessId::ClaudeCode),
+                blake3: String::new(),
+                created_by_memolatch: true,
+                updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            },
+            ManagedFileEntry {
+                path: home.join(".claude/CLAUDE.md"),
+                kind: ManagedKind::RulesBlock,
+                harness: Some(HarnessId::ClaudeCode),
+                blake3: String::new(),
+                created_by_memolatch: true,
+                updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            },
+            ManagedFileEntry {
+                path: home.join(".claude/settings.json"),
+                kind: ManagedKind::HookConfig,
+                harness: Some(HarnessId::ClaudeCode),
+                blake3: String::new(),
+                created_by_memolatch: true,
+                updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            },
+            ManagedFileEntry {
+                path: home.join(".config/kalki/policy.toml"),
+                kind: ManagedKind::PolicyRule,
+                harness: Some(HarnessId::Kalki),
+                blake3: String::new(),
+                created_by_memolatch: true,
+                updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            },
+            ManagedFileEntry {
+                path: home.join(".gemini/config/skills.json"),
+                kind: ManagedKind::SkillsRegistry,
+                harness: Some(HarnessId::Antigravity),
+                blake3: String::new(),
+                created_by_memolatch: true,
+                updated_at: "2026-12-25T00:00:00Z".to_owned(),
+            },
+        ],
+    };
+    save_managed_manifest(&vault, &manifest).unwrap();
+
+    let report = uninstall_managed(&env, &vault).unwrap();
+    assert_eq!(report.warnings.len(), 5);
+    assert_eq!(report.files_removed, Vec::<PathBuf>::new());
+    assert_eq!(report.files_reverted, Vec::<PathBuf>::new());
+    assert!(outside_claude.join("skills/memolatch/SKILL.md").is_file());
+    assert!(outside_claude.join("CLAUDE.md").is_file());
+    assert!(outside_claude.join("settings.json").is_file());
+    assert!(outside_kalki.join("policy.toml").is_file());
+    assert!(outside_gemini.join("config/skills.json").is_file());
+}
+
+#[test]
+fn format_hook_command_for_os_rejects_invalid_events_and_shell_injection() {
+    let clean_unix = PathBuf::from("/usr/local/bin/memolatch");
+    let clean_win = PathBuf::from(r"C:\Program Files\MemoLatch\memolatch.exe");
+
+    // Strict event allowlist
+    for bad_event in ["", "SessionStart", "stop && calc", "post-tool;id"] {
+        assert!(
+            matches!(
+                format_hook_command_for_os(&clean_unix, bad_event, HarnessId::ClaudeCode, false),
+                Err(MemolatchError::InvalidInput(_))
+            ),
+            "expected InvalidInput for bad event '{bad_event}'"
+        );
+    }
+
+    // Reject empty, NUL, CR, LF on both OSes
+    for bad_bin in [
+        "",
+        "/tmp/memo\0latch",
+        "/tmp/memo\rlatch",
+        "/tmp/memo\nlatch",
+    ] {
+        for is_win in [false, true] {
+            assert!(
+                matches!(
+                    format_hook_command_for_os(
+                        Path::new(bad_bin),
+                        "stop",
+                        HarnessId::ClaudeCode,
+                        is_win
+                    ),
+                    Err(MemolatchError::InvalidInput(_))
+                ),
+                "expected InvalidInput for control char in '{bad_bin:?}' (is_win={is_win})"
+            );
+        }
+    }
+
+    // Reject Windows shell-injectable characters when is_windows == true
+    for ch in ['"', '%', '!', '$', '`', '&', '|', '^', ';'] {
+        let poisoned = PathBuf::from(format!(r"C:\Tools\bad{ch}dir\memolatch.exe"));
+        assert!(
+            matches!(
+                format_hook_command_for_os(&poisoned, "stop", HarnessId::ClaudeCode, true),
+                Err(MemolatchError::InvalidInput(_))
+            ),
+            "expected InvalidInput for Windows metachar '{ch}'"
+        );
+    }
+
+    // Clean paths succeed on all 6 allowed events
+    for event in [
+        "session-start",
+        "pre-prompt",
+        "pre-invocation",
+        "post-tool",
+        "stop",
+        "pre-compact",
+    ] {
+        assert!(format_hook_command_for_os(&clean_unix, event, HarnessId::Codex, false).is_ok());
+        assert!(format_hook_command_for_os(&clean_win, event, HarnessId::Codex, true).is_ok());
+    }
 }

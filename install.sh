@@ -103,10 +103,19 @@ main() {
   fi
 
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+  tmp_dest=""
+  cleanup() {
+    rm -rf "$tmp_dir"
+    if [ -n "$tmp_dest" ] && [ -e "$tmp_dest" ]; then
+      rm -f "$tmp_dest"
+    fi
+  }
+  trap cleanup EXIT INT TERM
+
+  tmp_archive="${tmp_dir}/${archive}"
 
   say "Downloading MemoLatch (${target}, ${VERSION})..."
-  if ! download_file "${base_url}/${archive}" "${tmp_dir}/${archive}"; then
+  if ! download_file "${base_url}/${archive}" "$tmp_archive"; then
     err "failed to download ${base_url}/${archive}. If no binary release exists yet, build from source with: cargo install --git https://github.com/${REPO} --locked memolatch-cli"
   fi
 
@@ -130,33 +139,61 @@ main() {
     err "checksum entry for '${archive}' not found in SHA256SUMS.txt"
   fi
 
-  actual_hash="$(sha256_file "${tmp_dir}/${archive}" | tr '[:upper:]' '[:lower:]')"
+  actual_hash="$(sha256_file "$tmp_archive" | tr '[:upper:]' '[:lower:]')"
   if [ "$actual_hash" != "$expected_hash" ]; then
     err "SHA-256 mismatch for ${archive}: expected ${expected_hash}, got ${actual_hash}"
   fi
   say "Verified SHA-256 checksum (${actual_hash})."
 
-  extract_dir="${tmp_dir}/extract"
-  mkdir -p "$extract_dir"
-  tar -xzf "${tmp_dir}/${archive}" -C "$extract_dir"
+  tar_list="${tmp_dir}/tar_list.txt"
+  tar -tzf "$tmp_archive" > "$tar_list"
 
-  bin_src=""
-  if [ -f "${extract_dir}/memolatch" ]; then
-    bin_src="${extract_dir}/memolatch"
-  else
-    bin_src="$(find "$extract_dir" -maxdepth 2 -type f -name memolatch | head -n 1 || true)"
+  bin_entry=""
+  while IFS= read -r entry; do
+    [ -z "$entry" ] && continue
+    case "$entry" in
+      /*|-*|*..*)
+        err "refusing to extract archive with unsafe path entry: ${entry}"
+        ;;
+    esac
+    norm="${entry#./}"
+    case "$norm" in
+      memolatch|*/memolatch)
+        case "$norm" in
+          */*/*) ;;
+          *)
+            if [ -z "$bin_entry" ]; then
+              bin_entry="$entry"
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  done < "$tar_list"
+
+  if [ -z "$bin_entry" ]; then
+    err "archive did not contain a 'memolatch' binary"
   fi
 
-  if [ -z "$bin_src" ] || [ ! -f "$bin_src" ]; then
-    err "extracted archive did not contain a 'memolatch' binary"
+  extract_dir="${tmp_dir}/extract"
+  mkdir -p "$extract_dir"
+  tar -xzf "$tmp_archive" -C "$extract_dir" -- "$bin_entry"
+
+  bin_src="${extract_dir}/${bin_entry#./}"
+  if [ -L "$bin_src" ]; then
+    err "refusing to install symlinked 'memolatch' binary from archive"
+  fi
+  if [ ! -f "$bin_src" ]; then
+    err "extracted archive did not contain a regular 'memolatch' binary"
   fi
 
   mkdir -p "$INSTALL_DIR"
   dest="${INSTALL_DIR}/memolatch"
-  tmp_dest="${INSTALL_DIR}/.memolatch.tmp.$$"
+  tmp_dest="$(mktemp "${INSTALL_DIR}/.memolatch.tmp.XXXXXX")"
   cp "$bin_src" "$tmp_dest"
   chmod 0755 "$tmp_dest"
   mv -f "$tmp_dest" "$dest"
+  tmp_dest=""
 
   say "Installed MemoLatch to ${dest}"
   "$dest" --version

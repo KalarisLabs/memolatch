@@ -3,7 +3,7 @@
 //! deterministic canonical LF serializer, and fast token estimator.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::str::FromStr;
 
@@ -391,6 +391,7 @@ pub fn extract_wikilinks(body: &str) -> Vec<String> {
     let mut pos = 0usize;
     let mut at_line_start = true;
     let mut fence: Option<(u8, usize)> = None;
+    let mut tick_index: Option<HashMap<usize, (Vec<usize>, usize)>> = None;
 
     while pos < len {
         if let Some((fence_byte, fence_len)) = fence {
@@ -427,8 +428,9 @@ pub fn extract_wikilinks(body: &str) -> Vec<String> {
             }
             b'`' => {
                 let tick_count = count_consecutive(bytes, pos, b'`');
+                let index = tick_index.get_or_insert_with(|| build_backtick_index(bytes, pos));
                 if let Some(close_end) =
-                    find_closing_inline_code(bytes, pos + tick_count, tick_count)
+                    find_closing_inline_code_indexed(index, pos + tick_count, tick_count)
                 {
                     // Update `at_line_start` if the code span ended with a newline (rare).
                     at_line_start = close_end > 0 && bytes[close_end - 1] == b'\n';
@@ -595,10 +597,7 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
 /// Renders a single [`MemoryEntry`] into its canonical LF-only
 /// `<!-- ml:entry ... --> ... <!-- /ml:entry -->` Markdown block.
 pub fn render_entry_block(entry: &MemoryEntry) -> String {
-    let mut sorted_refs = entry.evidence_refs.clone();
-    sorted_refs.sort();
-    sorted_refs.dedup();
-    let refs_str = sorted_refs.join(",");
+    let refs_str = format_csv_attr_items(entry.evidence_refs.iter().map(String::as_str), false);
 
     let mut sorted_anchors = entry.anchors.clone();
     sorted_anchors.sort_by(|a, b| {
@@ -632,16 +631,9 @@ pub fn render_entry_block(entry: &MemoryEntry) -> String {
     push_attr(&mut out, "source", entry.source_system.as_str());
 
     if !entry.tags.is_empty() {
-        let mut tags: Vec<String> = entry
-            .tags
-            .iter()
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        tags.sort();
-        tags.dedup();
-        if !tags.is_empty() {
-            push_attr(&mut out, "tags", &tags.join(","));
+        let tags_str = format_csv_attr_items(entry.tags.iter().map(String::as_str), true);
+        if !tags_str.is_empty() {
+            push_attr(&mut out, "tags", &tags_str);
         }
     }
     if let Some(ref orch) = entry.orchestrator
@@ -675,10 +667,11 @@ pub fn render_entry_block(entry: &MemoryEntry) -> String {
         push_attr(&mut out, "superseded_by", sup_by);
     }
     if !entry.confirmed_sessions.is_empty() {
-        let mut sessions = entry.confirmed_sessions.clone();
-        sessions.sort();
-        sessions.dedup();
-        push_attr(&mut out, "confirmed", &sessions.join(","));
+        let confirmed_str =
+            format_csv_attr_items(entry.confirmed_sessions.iter().map(String::as_str), false);
+        if !confirmed_str.is_empty() {
+            push_attr(&mut out, "confirmed", &confirmed_str);
+        }
     }
     if let Some(ttl) = entry.ttl_seconds {
         let ttl_str = ttl.to_string();
@@ -1234,18 +1227,41 @@ fn count_consecutive(bytes: &[u8], start: usize, target: u8) -> usize {
     n
 }
 
-fn find_closing_inline_code(bytes: &[u8], start: usize, tick_count: usize) -> Option<usize> {
-    let mut pos = start;
-    while pos < bytes.len() {
-        let offset = memchr(b'`', &bytes[pos..])?;
-        pos += offset;
-        let run = count_consecutive(bytes, pos, b'`');
-        if run == tick_count {
-            return Some(pos + run);
-        }
-        pos += run;
+fn build_backtick_index(bytes: &[u8], start: usize) -> HashMap<usize, (Vec<usize>, usize)> {
+    let mut index: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
+    let mut scan = start;
+    while scan < bytes.len() {
+        let Some(off) = memchr(b'`', &bytes[scan..]) else {
+            break;
+        };
+        scan += off;
+        let run = count_consecutive(bytes, scan, b'`');
+        index
+            .entry(run)
+            .or_insert_with(|| (Vec::new(), 0))
+            .0
+            .push(scan);
+        scan += run;
     }
-    None
+    index
+}
+
+fn find_closing_inline_code_indexed(
+    index: &mut HashMap<usize, (Vec<usize>, usize)>,
+    search_from: usize,
+    tick_count: usize,
+) -> Option<usize> {
+    let (positions, cursor) = index.get_mut(&tick_count)?;
+    while *cursor < positions.len() && positions[*cursor] < search_from {
+        *cursor += 1;
+    }
+    if *cursor < positions.len() {
+        let close_start = positions[*cursor];
+        *cursor += 1;
+        Some(close_start + tick_count)
+    } else {
+        None
+    }
 }
 
 fn advance_one_char(s: &str, idx: usize) -> usize {
@@ -1499,9 +1515,9 @@ fn parse_entry_marker(trimmed_line: &str) -> Result<EntryMarkerAttrs> {
         None => None,
     };
 
-    let evidence_refs = split_csv_attr(&attrs, "refs");
-    let tags = split_csv_attr(&attrs, "tags");
-    let confirmed_sessions = split_csv_attr(&attrs, "confirmed");
+    let evidence_refs = parse_csv_attr(&attrs, "refs")?;
+    let tags = parse_csv_attr(&attrs, "tags")?;
+    let confirmed_sessions = parse_csv_attr(&attrs, "confirmed")?;
     let anchors = attrs
         .get("anchors")
         .map(|raw| parse_anchors_csv(raw))
@@ -1610,17 +1626,66 @@ fn optional_non_empty(attrs: &BTreeMap<String, String>, key: &str) -> Option<Str
     attrs.get(key).filter(|v| !v.is_empty()).cloned()
 }
 
-fn split_csv_attr(attrs: &BTreeMap<String, String>, key: &str) -> Vec<String> {
-    attrs
-        .get(key)
-        .map(|v| {
-            v.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
+fn percent_encode_csv_item(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' | ',' => {
+                let _ = write!(out, "%{:02X}", ch as u32);
+            }
+            c if c.is_control() => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_csv_attr_items<'a>(items: impl IntoIterator<Item = &'a str>, lowercase: bool) -> String {
+    let mut encoded: Vec<String> = items
+        .into_iter()
+        .filter_map(|raw| {
+            let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let normalized = if lowercase {
+                trimmed.to_ascii_lowercase()
+            } else {
+                trimmed.to_owned()
+            };
+            Some(percent_encode_csv_item(&normalized))
         })
-        .unwrap_or_default()
+        .collect();
+    encoded.sort();
+    encoded.dedup();
+    encoded.join(",")
+}
+
+fn parse_csv_attr(attrs: &BTreeMap<String, String>, key: &str) -> Result<Vec<String>> {
+    let Some(raw) = attrs.get(key) else {
+        return Ok(Vec::new());
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(MemolatchError::Serialization(format!(
+            "disallowed control character in ml:entry '{key}' attribute"
+        )));
+    }
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for segment in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let decoded = percent_decode_anchor_part(segment);
+        if decoded.chars().any(char::is_control) {
+            return Err(MemolatchError::Serialization(format!(
+                "disallowed encoded control character in ml:entry '{key}' attribute"
+            )));
+        }
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 fn finalize_entry_block(attrs: &EntryMarkerAttrs, lines: &[&str]) -> ParsedEntryBlock {
@@ -1918,7 +1983,15 @@ fn needs_yaml_quoting(s: &str) -> bool {
         || s.contains('\'')
         || s.contains('[')
         || s.contains(']')
+        || s.contains('{')
+        || s.contains('}')
         || s.contains(',')
+        || s.contains("!!")
+        || s.contains(" &")
+        || s.contains(" *")
+        || s.split_whitespace()
+            .skip(1)
+            .any(|tok| tok.starts_with('&') || tok.starts_with('*'))
 }
 
 fn normalize_lf(s: &str) -> String {

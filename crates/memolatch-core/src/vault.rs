@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
@@ -26,6 +26,10 @@ use crate::types::{
     HarnessId, Lane, LineageEdge, LineageRelation, MemoryEntry, ProjectIdentity, RecallHit,
     RecallQuery, Role, Scope, SourceSystem, TrustTier, VaultConfig, VaultStatus,
 };
+
+/// Maximum file size (16 MiB) allowed when reading vault Markdown, inbox JSON,
+/// config, or audit JSONL files.
+const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Process-local per-vault mutex table paired with OS-level `File::lock()`
 /// (`flock(2)` / `LockFileEx`) so both intra-process threads and independent OS
@@ -223,8 +227,9 @@ impl Vault {
             std::env::current_dir()?.join(root)
         };
 
+        git::create_dir_all_secure(&abs_root)?;
         for sub in ["global", "projects", "inbox", ".latch", ".obsidian"] {
-            fs::create_dir_all(abs_root.join(sub))?;
+            git::create_dir_all_secure(&abs_root.join(sub))?;
         }
 
         let vault_shell = Self {
@@ -248,8 +253,9 @@ impl Vault {
             };
 
             let audit_jsonl = abs_root.join(".latch").join("audit.jsonl");
+            reject_symlink(&audit_jsonl, "audit.jsonl")?;
             if !audit_jsonl.exists() {
-                OpenOptions::new()
+                git::open_options_secure()
                     .create(true)
                     .append(true)
                     .open(&audit_jsonl)?;
@@ -391,9 +397,10 @@ impl Vault {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let latch_dir = self.root.join(".latch");
-        fs::create_dir_all(&latch_dir)?;
+        git::create_dir_all_secure(&latch_dir)?;
         let lock_path = latch_dir.join("write.lock");
-        let lock_file = OpenOptions::new()
+        reject_symlink(&lock_path, "write.lock")?;
+        let lock_file = git::open_options_secure()
             .create(true)
             .read(true)
             .write(true)
@@ -494,7 +501,7 @@ impl Vault {
                     continue;
                 }
 
-                let bytes = fs::read(&abs)?;
+                let bytes = read_bounded_bytes(&abs, MAX_VAULT_FILE_BYTES)?;
                 let actual_blake3 = git::blake3_bytes(&bytes);
                 if let Some(latest_rec) = db.get_vault_file(rel)?
                     && latest_rec.blake3_hex == actual_blake3
@@ -635,10 +642,32 @@ impl Vault {
                         .is_some_and(|old| old.content_blake3 == entry.content_blake3);
 
                     if !unchanged {
-                        let clean_title = sanitize::sanitize_for_write(&entry.title)?;
+                        let norm_title = single_line(&entry.title);
+                        let clean_title = sanitize::sanitize_for_write(&norm_title)?;
                         let clean_body = sanitize::sanitize_for_write(&entry.body)?;
                         entry.title = clean_title.sanitized_text;
                         entry.body = clean_body.sanitized_text;
+
+                        let mut clean_tags: Vec<String> = Vec::with_capacity(entry.tags.len());
+                        for raw_tag in &entry.tags {
+                            let tag_single = single_line(raw_tag);
+                            let clean_tag = sanitize::sanitize_for_write(&tag_single)?
+                                .sanitized_text
+                                .trim()
+                                .to_ascii_lowercase();
+                            if !clean_tag.is_empty() {
+                                clean_tags.push(clean_tag);
+                            }
+                        }
+                        clean_tags.sort();
+                        clean_tags.dedup();
+                        entry.tags = clean_tags;
+
+                        for anchor in &mut entry.anchors {
+                            let norm_path = normalize_rel_path(&single_line(&anchor.path));
+                            anchor.path = sanitize::sanitize_for_write(&norm_path)?.sanitized_text;
+                        }
+
                         entry.wikilinks = markdown::extract_wikilinks(&format!(
                             "{}\n{}",
                             entry.title, entry.body
@@ -664,7 +693,8 @@ impl Vault {
                     final_entries.push(entry);
                 }
                 ParsedSection::HumanFreehand { title, body } => {
-                    let clean_title = sanitize::sanitize_for_write(&title)?;
+                    let norm_title = single_line(&title);
+                    let clean_title = sanitize::sanitize_for_write(&norm_title)?;
                     let clean_body = sanitize::sanitize_for_write(&body)?;
                     let kind = if file_kind == "preferences" {
                         EntryKind::Preference
@@ -803,7 +833,8 @@ impl Vault {
     /// index while enforcing L1 sanitization, 3-lane trust tiers, lineage DAG
     /// cycle checks, atomic Markdown rewrites, and hash-chained auditing.
     pub fn save(&self, req: SaveRequest) -> Result<MemoryEntry> {
-        if req.title.trim().is_empty() {
+        let normalized_title = single_line(&req.title);
+        if normalized_title.is_empty() {
             return Err(MemolatchError::InvalidInput(
                 "memory title must not be empty".to_string(),
             ));
@@ -813,9 +844,12 @@ impl Vault {
                 "project-scoped save requires repo_dir".to_string(),
             ));
         }
+        if let Some(ref sid) = req.session_id {
+            validate_session_id_chars(sid)?;
+        }
 
         // Stage 1: Run deterministic L1 sanitizer BEFORE acquiring write.lock!
-        let clean_title = match sanitize::sanitize_for_write(&req.title) {
+        let clean_title = match sanitize::sanitize_for_write(&normalized_title) {
             Ok(out) => out.sanitized_text,
             Err(MemolatchError::SanitizeBlocked { violations }) => {
                 self.log_security_blocked(&req.harness, "save_title", &violations)?;
@@ -834,7 +868,8 @@ impl Vault {
 
         let mut normalized_tags: Vec<String> = Vec::with_capacity(req.tags.len());
         for raw_tag in &req.tags {
-            let clean_tag = match sanitize::sanitize_for_write(raw_tag) {
+            let tag_single = single_line(raw_tag);
+            let clean_tag = match sanitize::sanitize_for_write(&tag_single) {
                 Ok(out) => out.sanitized_text.trim().to_ascii_lowercase(),
                 Err(MemolatchError::SanitizeBlocked { violations }) => {
                     self.log_security_blocked(&req.harness, "save_tag", &violations)?;
@@ -849,6 +884,19 @@ impl Vault {
         normalized_tags.sort();
         normalized_tags.dedup();
 
+        let mut prepared_anchors = req.anchors;
+        for anchor in &mut prepared_anchors {
+            let norm_path = normalize_rel_path(&single_line(&anchor.path));
+            anchor.path = match sanitize::sanitize_for_write(&norm_path) {
+                Ok(out) => out.sanitized_text,
+                Err(MemolatchError::SanitizeBlocked { violations }) => {
+                    self.log_security_blocked(&req.harness, "save_anchor", &violations)?;
+                    return Err(MemolatchError::SanitizeBlocked { violations });
+                }
+                Err(other) => return Err(other),
+            };
+        }
+
         // Stage 2: Resolve project identity and auto-hash Lane A file anchors outside lock.
         let project = req
             .repo_dir
@@ -856,10 +904,8 @@ impl Vault {
             .map(git::resolve_project)
             .transpose()?;
 
-        let mut prepared_anchors = req.anchors;
         if let Some(ref repo_dir) = req.repo_dir {
             for anchor in &mut prepared_anchors {
-                anchor.path = normalize_rel_path(&anchor.path);
                 if anchor.kind.eq_ignore_ascii_case("file") {
                     let resolved = git::ensure_within_root(repo_dir, Path::new(&anchor.path))?;
                     if anchor.blake3.is_none() && resolved.is_file() {
@@ -1136,6 +1182,21 @@ impl Vault {
             }
             Err(other) => return Err(other),
         };
+        let clean_command = match req.command {
+            Some(raw_cmd) => match sanitize::sanitize_for_write(&raw_cmd) {
+                Ok(out) => Some(out.sanitized_text),
+                Err(MemolatchError::SanitizeBlocked { violations }) => {
+                    self.log_security_blocked(
+                        &harness_label,
+                        "record_evidence_command",
+                        &violations,
+                    )?;
+                    return Err(MemolatchError::SanitizeBlocked { violations });
+                }
+                Err(other) => return Err(other),
+            },
+            None => None,
+        };
 
         let now_ms = time::now_utc_ms();
         let created_at = time::format_rfc3339_utc(now_ms);
@@ -1155,7 +1216,7 @@ impl Vault {
             actor_harness: req.actor_harness,
             orchestrator: req.orchestrator,
             session_id: req.session_id,
-            command: req.command,
+            command: clean_command,
             exit_code: req.exit_code,
             inbox_path: inbox_path.clone(),
             sha256,
@@ -1172,7 +1233,7 @@ impl Vault {
         let serialized = serde_json::to_string_pretty(&receipt)?;
 
         self.with_write_lock(|| {
-            let abs = git::ensure_within_root(&self.root, Path::new(&inbox_path))?;
+            let abs = resolve_inbox_path(&self.root, &inbox_path)?;
             git::atomic_write_file(&abs, serialized.as_bytes())?;
 
             let mut db = IndexDb::open_read_write(&self.db_path())?;
@@ -1200,7 +1261,7 @@ impl Vault {
 
     /// Reads an immutable `inbox/` evidence receipt and its raw sanitized
     /// content using a strict read-only DB handle and `ensure_within_root`
-    /// path-traversal guard.
+    /// confinement strictly scoped to `<vault>/inbox`.
     pub fn read_ref(&self, ref_id: &str) -> Result<(EvidenceRef, String)> {
         if ref_id.is_empty()
             || ref_id.contains('/')
@@ -1218,8 +1279,8 @@ impl Vault {
             MemolatchError::NotFound(format!("evidence ref '{ref_id}' not found"))
         })?;
 
-        let abs = git::ensure_within_root(&self.root, Path::new(&evidence.inbox_path))?;
-        let raw = fs::read_to_string(&abs)?;
+        let abs = resolve_inbox_path(&self.root, &evidence.inbox_path)?;
+        let raw = read_bounded_string(&abs, MAX_VAULT_FILE_BYTES)?;
         if let Ok(parsed) = serde_json::from_str::<InboxReceiptFile>(&raw) {
             Ok((evidence, parsed.content))
         } else {
@@ -1240,9 +1301,13 @@ impl Vault {
         harness: &str,
         session_id: Option<&str>,
     ) -> Result<MemoryEntry> {
+        if let Some(sid) = session_id {
+            validate_session_id_chars(sid)?;
+        }
         let now_ms = time::now_utc_ms();
         let now = time::format_rfc3339_utc(now_ms);
         let norm_session = normalize_confirm_session_id(harness, session_id);
+        validate_session_id_chars(&norm_session)?;
         let human_confirmed = matches!(
             harness.trim().to_ascii_lowercase().as_str(),
             "user" | "human" | "obsidian"
@@ -1680,13 +1745,15 @@ impl Vault {
         let mut rendered = String::with_capacity(1024);
         rendered.push_str("# MemoLatch Context\n");
         if let Some(ref proj) = project {
-            let slug = cfg
+            let raw_slug = cfg
                 .projects
                 .get(&proj.project_id)
                 .map_or(proj.slug.as_str(), String::as_str);
-            let _ = write!(rendered, "\nProject: `{slug}` (`{}`)", proj.project_id);
+            let safe_slug = sanitize_context_inline(raw_slug);
+            let _ = write!(rendered, "\nProject: `{safe_slug}` (`{}`)", proj.project_id);
             if let Some(ref branch) = proj.worktree_branch {
-                let _ = write!(rendered, " · branch `{branch}`");
+                let safe_branch = sanitize_context_inline(branch);
+                let _ = write!(rendered, " · branch `{safe_branch}`");
             }
             rendered.push('\n');
         }
@@ -1881,9 +1948,13 @@ impl Vault {
             )?;
 
             // 2. Restore immutable evidence receipts from `inbox/`.
+            for top in ["global", "projects", "inbox"] {
+                reject_symlink(&self.root.join(top), top)?;
+            }
             let inbox_dir = self.root.join("inbox");
             if inbox_dir.is_dir() {
                 let mut inbox_files: Vec<PathBuf> = WalkDir::new(&inbox_dir)
+                    .follow_links(false)
                     .into_iter()
                     .filter_map(std::result::Result::ok)
                     .filter(|e| e.file_type().is_file())
@@ -1892,8 +1963,13 @@ impl Vault {
                     .collect();
                 inbox_files.sort();
                 for path in inbox_files {
-                    let raw = fs::read_to_string(&path)?;
+                    git::ensure_within_root(&inbox_dir, &path)?;
+                    let raw = read_bounded_string(&path, MAX_VAULT_FILE_BYTES)?;
                     if let Ok(receipt) = serde_json::from_str::<InboxReceiptFile>(&raw) {
+                        // Reject receipts whose `inbox_path` escapes `<vault>/inbox`.
+                        if resolve_inbox_path(&self.root, &receipt.evidence.inbox_path).is_err() {
+                            continue;
+                        }
                         db.insert_evidence_ref(&receipt.evidence)?;
                     }
                 }
@@ -1907,7 +1983,8 @@ impl Vault {
             let mut edges_to_restore: Vec<LineageEdge> = Vec::new();
 
             for (rel, abs) in &md_files {
-                let bytes = fs::read(abs)?;
+                git::ensure_within_root(&self.root, abs)?;
+                let bytes = read_bounded_bytes(abs, MAX_VAULT_FILE_BYTES)?;
                 let content = String::from_utf8(bytes.clone()).map_err(|err| {
                     MemolatchError::Serialization(format!(
                         "vault Markdown file '{rel}' is not valid UTF-8: {err}"
@@ -1939,23 +2016,61 @@ impl Vault {
                                 project_slug.clone(),
                                 Some(rel.clone()),
                             );
-                            let Ok(clean_title) = sanitize::sanitize_for_write(&entry.title) else {
+                            let norm_title = single_line(&entry.title);
+                            let Ok(clean_title) = sanitize::sanitize_for_write(&norm_title) else {
                                 continue;
                             };
                             let Ok(clean_body) = sanitize::sanitize_for_write(&entry.body) else {
                                 continue;
                             };
-                            if clean_title.redacted_count > 0
+                            let mut dirty_entry = clean_title.redacted_count > 0
                                 || clean_title.stripped_count > 0
+                                || clean_title.sanitized_text != entry.title
                                 || clean_body.redacted_count > 0
-                                || clean_body.stripped_count > 0
-                            {
+                                || clean_body.stripped_count > 0;
+                            if dirty_entry {
                                 entry.title = clean_title.sanitized_text;
                                 entry.body = clean_body.sanitized_text;
                                 entry.wikilinks = markdown::extract_wikilinks(&format!(
                                     "{}\n{}",
                                     entry.title, entry.body
                                 ));
+                            }
+
+                            let mut tags_ok = true;
+                            let mut clean_tags: Vec<String> = Vec::with_capacity(entry.tags.len());
+                            for raw_tag in &entry.tags {
+                                if let Ok(out) = sanitize::sanitize_for_write(raw_tag) {
+                                    if out.redacted_count > 0 || out.stripped_count > 0 {
+                                        dirty_entry = true;
+                                    }
+                                    clean_tags.push(out.sanitized_text);
+                                } else {
+                                    tags_ok = false;
+                                    break;
+                                }
+                            }
+                            if !tags_ok {
+                                continue;
+                            }
+                            entry.tags = clean_tags;
+
+                            let mut anchors_ok = true;
+                            for anchor in &mut entry.anchors {
+                                if let Ok(out) = sanitize::sanitize_for_write(&anchor.path) {
+                                    if out.redacted_count > 0 || out.stripped_count > 0 {
+                                        dirty_entry = true;
+                                    }
+                                    anchor.path = out.sanitized_text;
+                                } else {
+                                    anchors_ok = false;
+                                    break;
+                                }
+                            }
+                            if !anchors_ok {
+                                continue;
+                            }
+                            if dirty_entry {
                                 entry.content_blake3 = Some(git::blake3_bytes(
                                     markdown::render_entry_block(&entry).as_bytes(),
                                 ));
@@ -1979,7 +2094,9 @@ impl Vault {
                             all_entries.push(entry);
                         }
                         ParsedSection::HumanFreehand { title, body } => {
-                            let Ok(clean_title_out) = sanitize::sanitize_for_write(&title) else {
+                            let norm_title = single_line(&title);
+                            let Ok(clean_title_out) = sanitize::sanitize_for_write(&norm_title)
+                            else {
                                 // Quarantine/skip blocked freehand injection without mutating Markdown.
                                 continue;
                             };
@@ -2217,7 +2334,7 @@ fn validate_vault_root_path(path: &Path) -> Result<()> {
 }
 
 fn load_config_from_disk(path: &Path) -> Result<VaultConfig> {
-    let raw = fs::read_to_string(path)?;
+    let raw = read_bounded_string(path, MAX_VAULT_FILE_BYTES)?;
     let cfg: VaultConfig = toml::from_str(&raw)?;
     Ok(cfg)
 }
@@ -2437,7 +2554,7 @@ fn write_planned_markdown_file(
 
     let (existing_extra_lines, existing_heading, existing_preamble, existing_tags) =
         if abs.is_file() {
-            let existing_raw = fs::read_to_string(&abs)?;
+            let existing_raw = read_bounded_string(&abs, MAX_VAULT_FILE_BYTES)?;
             match markdown::parse_vault_markdown(&existing_raw) {
                 Ok(parsed) => {
                     let extras = parsed
@@ -2593,8 +2710,9 @@ fn append_audit_jsonl_line(
     payload: &serde_json::Value,
 ) -> Result<()> {
     if let Some(parent) = audit_jsonl_path.parent() {
-        fs::create_dir_all(parent)?;
+        git::create_dir_all_secure(parent)?;
     }
+    reject_symlink(audit_jsonl_path, "audit.jsonl")?;
     let record = AuditJsonlRecord {
         seq: entry.seq,
         timestamp_utc: entry.created_at.clone(),
@@ -2607,12 +2725,14 @@ fn append_audit_jsonl_line(
     let mut line = serde_json::to_string(&record)?;
     line.push('\n');
 
-    let mut file = OpenOptions::new()
+    let mut file = git::open_options_secure()
         .create(true)
         .append(true)
         .open(audit_jsonl_path)?;
     file.write_all(line.as_bytes())?;
     file.flush()?;
+    file.sync_all()?;
+    git::set_file_mode_0600(audit_jsonl_path)?;
     Ok(())
 }
 
@@ -2622,22 +2742,56 @@ fn replay_audit_jsonl_into_db(
     derived_edges_out: &mut Vec<LineageEdge>,
     confirmations_out: &mut Vec<(String, String, String)>,
 ) -> Result<()> {
+    reject_symlink(audit_jsonl_path, "audit.jsonl")?;
     if !audit_jsonl_path.is_file() {
         return Ok(());
     }
-    let (existing_count, _) = db.verify_audit_chain()?;
+    let (existing_count, existing_valid) = db.verify_audit_chain()?;
+    if !existing_valid {
+        return Err(MemolatchError::Config(
+            "existing SQLite audit_ledger failed hash chain verification".to_string(),
+        ));
+    }
     let existing_i64 = i64::try_from(existing_count).unwrap_or(0);
 
-    let file = File::open(audit_jsonl_path)?;
-    let reader = BufReader::new(file);
-    for line_res in reader.lines() {
-        let line = line_res?;
+    let raw = read_bounded_string(audit_jsonl_path, MAX_VAULT_FILE_BYTES)?;
+
+    // Pass 1: verify the ENTIRE JSONL hash chain from seq 1 BEFORE trusting any
+    // `confirm` / `derived_from` payload extracted from it.
+    let mut records: Vec<AuditJsonlRecord> = Vec::new();
+    let mut expected_seq: i64 = 1;
+    let mut expected_prev = crate::db::GENESIS_PREV_HASH.to_string();
+    for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let rec: AuditJsonlRecord = serde_json::from_str(trimmed)?;
+        let payload_json = crate::db::canonicalize_json_string(&rec.payload)?;
+        let (target_id, orchestrator, session_id) = crate::db::extract_audit_fields(&rec.payload);
+        let computed = crate::db::compute_audit_entry_hash(
+            rec.seq,
+            &rec.timestamp_utc,
+            &rec.event_type,
+            &rec.harness,
+            &rec.prev_hash,
+            &payload_json,
+            &target_id,
+            orchestrator.as_deref(),
+            session_id.as_deref(),
+        );
+        if rec.seq != expected_seq || rec.prev_hash != expected_prev || computed != rec.entry_hash {
+            return Err(MemolatchError::Config(format!(
+                "audit.jsonl hash chain broken at seq {}",
+                rec.seq
+            )));
+        }
+        expected_prev.clone_from(&rec.entry_hash);
+        expected_seq = expected_seq.saturating_add(1);
+        records.push(rec);
+    }
 
+    for rec in records {
         // Collect any `derived_from` edges from historical save/supersede events.
         if let Some(target_id) = rec
             .payload
@@ -2761,13 +2915,17 @@ fn evaluate_effective_freshness(
             .as_deref();
 
         if actual != Some(expected_b3.as_str()) {
-            let branch = entry.worktree_branch.as_deref().unwrap_or("unknown");
-            let short_sha = entry
-                .worktree_head_sha
-                .as_deref()
-                .map_or("unknown", |s| &s[..s.len().min(7)]);
+            let branch =
+                sanitize_context_inline(entry.worktree_branch.as_deref().unwrap_or("unknown"));
+            let short_sha = sanitize_context_inline(
+                entry
+                    .worktree_head_sha
+                    .as_deref()
+                    .map_or("unknown", |s| s.get(..s.len().min(7)).unwrap_or("unknown")),
+            );
+            let safe_norm = sanitize_context_inline(&norm);
             let note = format!(
-                "STALE in this worktree · verified on {branch}@{short_sha} (anchor '{norm}' differs)"
+                "STALE in this worktree · verified on {branch}@{short_sha} (anchor '{safe_norm}' differs)"
             );
             return (Freshness::Stale, Some(note));
         }
@@ -2853,6 +3011,88 @@ fn non_empty_str(s: &str) -> Option<String> {
     } else {
         Some(t.to_string())
     }
+}
+
+/// Rejects `path` if it exists and is a symlink (never follow links for vault
+/// control files such as `write.lock` and `audit.jsonl`).
+fn reject_symlink(path: &Path, label: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(MemolatchError::PathTraversal(format!(
+            "symlinked vault path rejected for {label}: '{}'",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves a vault-relative `inbox/...` path and guarantees it stays strictly
+/// within `<vault>/inbox`.
+fn resolve_inbox_path(vault_root: &Path, inbox_rel: &str) -> Result<PathBuf> {
+    let norm = normalize_rel_path(inbox_rel);
+    if !norm.starts_with("inbox/") {
+        return Err(MemolatchError::PathTraversal(format!(
+            "evidence path '{inbox_rel}' is outside inbox/"
+        )));
+    }
+    let inbox_root = vault_root.join("inbox");
+    let sub = norm.trim_start_matches("inbox/");
+    git::ensure_within_root(&inbox_root, Path::new(sub))
+}
+
+/// Reads at most `max` bytes from `path`, erroring if the file is larger.
+fn read_bounded_bytes(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max {
+        return Err(MemolatchError::InvalidInput(format!(
+            "file '{}' exceeds {} byte safety limit",
+            path.display(),
+            max
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_string(path: &Path, max: u64) -> Result<String> {
+    let bytes = read_bounded_bytes(path, max)?;
+    String::from_utf8(bytes).map_err(|err| {
+        MemolatchError::Serialization(format!(
+            "file '{}' is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}
+
+/// Rejects session identifiers containing CSV delimiters, control characters,
+/// or excessive length (they are serialized comma-joined in Markdown).
+fn validate_session_id_chars(sid: &str) -> Result<()> {
+    if sid.len() > 256 || sid.chars().any(|c| c == ',' || c.is_control()) {
+        return Err(MemolatchError::InvalidInput(
+            "session_id must be <= 256 bytes and contain no commas or control characters"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Flattens untrusted inline metadata (branch names, slugs, paths) for safe
+/// interpolation into `ContextBundle.rendered_markdown`.
+fn sanitize_context_inline(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+        .collect();
+    let trimmed = flat.trim();
+    let mut out: String = trimmed.chars().take(200).collect();
+    if let Ok(clean) = sanitize::sanitize_for_write(&out) {
+        out = clean.sanitized_text;
+    } else {
+        out = "[blocked]".to_string();
+    }
+    out.replace(['\r', '\n', '`'], " ")
 }
 
 fn single_line(s: &str) -> String {
