@@ -110,6 +110,7 @@ below are active in the shipped codebase and enforced in CI:
 ## Continuous Security Verification
 
 Every push and pull request runs `cargo-deny`, `cargo-audit`, CodeQL (`rust` and
-`actions`), `gitleaks`, `shellcheck`, `actionlint`, architectural invariant
-checks (`scripts/invariants.sh`), and the `secbench_l1` sanitizer regression
-suite across Linux, macOS, and Windows.
+`actions`), `gitleaks`, `shellcheck`, `actionlint`, and architectural invariant
+checks (`scripts/invariants.sh`) on Ubuntu CI runners, alongside the full
+workspace test suite (including `secbench_l1`) and release binary checks across
+Linux, macOS, and Windows.

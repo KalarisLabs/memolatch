@@ -21,10 +21,10 @@ automatically by `scripts/invariants.sh` and `deny.toml`):
    banned).
 4. **MIT-compatible licensing only:** MemoLatch is MIT licensed. New
    dependencies must satisfy the allowlist in `deny.toml`.
-5. **Memory and panic safety:** `#![forbid(unsafe_code)]` is required across the
-   workspace and all crate roots. Keep `0` `.unwrap()` and `.expect(` calls in
-   `crates/*/src/` (propagate `MemolatchError` via `?` or handle fallbacks
-   explicitly).
+5. **Memory and panic safety:** `#![forbid(unsafe_code)]` is enforced across the
+   workspace and all crate roots (`scripts/invariants.sh` and Cargo lints). Keep
+   `0` `.unwrap()` and `.expect(` calls in `crates/*/src/` (enforced by code
+   review; propagate `MemolatchError` via `?` or handle fallbacks explicitly).
 6. **Binary and skill budgets:** The stripped release binary must stay under
    12 MB on Linux, macOS, and Windows. `skills/memolatch/SKILL.md` must stay
    under 110 lines with a frontmatter `description` of at most 160 characters.
