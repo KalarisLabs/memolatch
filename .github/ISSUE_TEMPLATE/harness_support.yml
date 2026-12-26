@@ -1,0 +1,70 @@
+name: Harness / orchestrator support
+description: Request integration or report compatibility issues for a coding agent or multi-agent orchestrator.
+title: "[Harness]: "
+labels:
+  - harness
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to request support for a new coding agent or multi-agent orchestrator, or to report changed config paths / hook schemas for an existing harness.
+
+  - type: input
+    id: tool_name
+    attributes:
+      label: Coding Agent or Orchestrator Name
+      description: Official tool name and link to its homepage or repository.
+      placeholder: "e.g., FooAgent (https://github.com/example/fooagent)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request Type
+      options:
+        - Add new harness support
+        - Fix existing harness wiring or hook envelope
+        - Update changed config, rules, or skill paths
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: operating_systems
+    attributes:
+      label: Operating Systems
+      description: Select the operating systems where you use this tool.
+      options:
+        - label: macOS
+        - label: Linux
+        - label: Windows (native)
+
+  - type: textarea
+    id: paths
+    attributes:
+      label: Config, Hook, Rules, and Skill Paths
+      description: List the exact file or directory paths this tool reads on each OS (global settings, lifecycle hooks config, global rules/instructions file, and Agent Skills directory).
+      placeholder: |
+        - macOS / Linux config: ~/.fooagent/settings.json
+        - Windows config: %APPDATA%\fooagent\settings.json
+        - Global rules file: ~/.fooagent/AGENTS.md
+        - Skills directory: ~/.agents/skills/ (or ~/.fooagent/skills/)
+    validations:
+      required: true
+
+  - type: input
+    id: hook_schema_link
+    attributes:
+      label: Hook JSON Schema / Lifecycle Documentation URL
+      description: Link to official docs describing lifecycle hook events, stdin payload fields, timeout units (seconds vs. milliseconds), and stdout JSON envelope format (if supported).
+      placeholder: "https://docs.example.com/hooks"
+    validations:
+      required: false
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Sample Payloads & Edge Cases
+      description: Share sample hook stdin/stdout JSON, double-fire or compaction quirks, subagent/worktree behavior, or policy allowlist requirements.
+    validations:
+      required: false

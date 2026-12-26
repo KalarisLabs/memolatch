@@ -11,6 +11,9 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/KalarisLabs/memolatch"
+readme = "README.md"
+keywords = ["agent-memory", "obsidian", "sqlite", "fts5", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 authors = ["Kalaris Labs <hello@kalarislabs.com>"]
 
 [workspace.lints.rust]
