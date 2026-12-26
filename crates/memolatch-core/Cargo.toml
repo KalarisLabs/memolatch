@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 authors.workspace = true
 description = "Core deterministic memory engine, sanitizer, SQLite FTS5 index, and harness connectors for MemoLatch."
 

@@ -1,0 +1,43 @@
+name: Feature request
+description: Propose a new feature or improvement that fits MemoLatch's local-first architecture.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        MemoLatch is intentionally a small, synchronous, local-only Rust CLI backed by plain Markdown and bundled SQLite. Please make sure your proposal fits those boundaries before submitting.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow friction or missing capability are you running into?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI command, vault structure, hook behavior, or UX you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Architecture Alignment
+      description: Confirm this proposal respects MemoLatch's core architectural invariants.
+      options:
+        - label: This request respects MemoLatch's zero-LLM, zero-MCP, zero-cloud, zero-daemon, local-first principles (no API keys, hidden models, network servers, or external database daemons).
+          required: true

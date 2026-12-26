@@ -1,5 +1,12 @@
 # MemoLatch
 
+[![CI](https://github.com/KalarisLabs/memolatch/actions/workflows/ci.yml/badge.svg)](https://github.com/KalarisLabs/memolatch/actions/workflows/ci.yml)
+[![Security](https://github.com/KalarisLabs/memolatch/actions/workflows/security.yml/badge.svg)](https://github.com/KalarisLabs/memolatch/actions/workflows/security.yml)
+[![CodeQL](https://github.com/KalarisLabs/memolatch/actions/workflows/codeql.yml/badge.svg)](https://github.com/KalarisLabs/memolatch/actions/workflows/codeql.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
+[![Zero-LLM | 100% Local](https://img.shields.io/badge/LLM-none%20%7C%20100%25%20local-brightgreen.svg)](ARCHITECTURE.md)
+
 **One local, zero-LLM, Obsidian-style memory vault shared by every coding agent on your computer.**
 
 No LLM inside. No API keys asked. No MCP server. No cloud account. No Docker. No Postgres daemon burning RAM.
@@ -220,6 +227,19 @@ MemoLatch is built directly on empirical findings from recent agent memory liter
 - **Structured Multi-Signal Recall, Belief Revision & Utility Ranking (`Hindsight` [arXiv:2512.12818](https://arxiv.org/abs/2512.12818), `Graph-Native Cognitive Memory` [arXiv:2603.17244](https://arxiv.org/abs/2603.17244), `MemLens` [arXiv:2607.25992](https://arxiv.org/abs/2607.25992)):** Informs MemoLatch's append-only `SUPERSEDES` revision history, multi-signal retrieval, and usefulness-aware curation without requiring heavy database clusters.
 
 **Kalaris Labs Research Paper (In Preparation):** Alongside the open-source engine, Kalaris Labs is authoring a companion technical paper evaluating this **zero-LLM deterministic vault + user-agent intelligence** architecture across LongMemEval, DolphinBench, SWE-ContextBench, BEAM, and cross-harness coding evaluations (with full open rubrics and reproducible SHA-256 run ledgers).
+
+---
+
+## Documentation, Contributing & Security
+
+- **[Installation Guide](INSTALL.md):** Agent self-setup protocol, SHA-256 verified platform installers, building from source, multi-agent orchestrator notes, and clean uninstall.
+- **[Architecture](ARCHITECTURE.md):** Workspace layout, module responsibilities, 3-lane epistemic model, write/read data flows, and enforced invariants.
+- **[Contributing](CONTRIBUTING.md):** Local toolchain setup, pre-PR verification commands, coding conventions, and how to add a new coding-agent connector.
+- **[Security Policy](SECURITY.md):** Vulnerability disclosure via GitHub Private Vulnerability Reporting, response timelines, and shipped security controls.
+- **[Code of Conduct](CODE_OF_CONDUCT.md):** Community standards (Contributor Covenant v2.1).
+- **[Changelog](CHANGELOG.md):** Unreleased changes and development history.
+
+Questions, ideas, and agent integration proposals are welcome in [GitHub Discussions](https://github.com/KalarisLabs/memolatch/discussions). Please report bugs or request new harness integrations using the [issue forms](https://github.com/KalarisLabs/memolatch/issues/new/choose).
 
 ---
 

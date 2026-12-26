@@ -1,0 +1,72 @@
+name: Bug report
+description: Report a bug, crash, or unexpected behavior in MemoLatch.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. If this is a **security vulnerability** (sanitizer bypass, path traversal, secret leak), please stop and report it privately via [GitHub Security Advisories](https://github.com/KalarisLabs/memolatch/security/advisories/new).
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      description: Which OS and architecture are you running MemoLatch on?
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Windows (native x64)
+        - Windows (native arm64)
+        - Container / WSL / Other
+    validations:
+      required: true
+
+  - type: input
+    id: harness
+    attributes:
+      label: Coding Agent / Orchestrator Harness
+      description: Which agent or orchestrator triggered the issue (or "cli-only" if reproduced directly in your shell)?
+      placeholder: "e.g., claude-code, codex, antigravity, grok-build, cursor, opencode, t3-code, cli-only"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: MemoLatch Version
+      description: Output of `memolatch --version` (or commit SHA if built from source).
+      placeholder: "e.g., memolatch 0.0.1 (commit 6aea622)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Diagnostics (`memolatch doctor --json`)
+      description: Paste the output of `memolatch doctor --json` (remove any private directory names you do not want to share).
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, hook stdin JSON, or Markdown vault state needed to reproduce the bug.
+      placeholder: |
+        1. Run `memolatch ...`
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what actually happened (include exact error output and exit code if applicable).
+    validations:
+      required: true
