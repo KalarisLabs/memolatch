@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::SCHEMA_VERSION;
-use crate::db::{IndexDb, VaultFileRecord, VaultMutation};
+use crate::db::{FtsQueryMode, IndexDb, VaultFileRecord, VaultMutation};
 use crate::error::{MemolatchError, Result};
 use crate::git;
 use crate::markdown::{self, ParsedSection, VaultFrontmatterMeta};
@@ -439,13 +439,22 @@ impl Vault {
         }
 
         let disk_files = discover_entry_markdown_files(&self.root);
-        let cached_map: BTreeMap<String, VaultFileRecord> = {
+        let (cached_map, schema_current): (BTreeMap<String, VaultFileRecord>, bool) = {
             let ro = IndexDb::open_read_only(&db_path)?;
-            ro.list_vault_files()?
-                .into_iter()
-                .map(|r| (r.rel_path.clone(), r))
-                .collect()
+            if ro.is_index_schema_current() {
+                let files = ro
+                    .list_vault_files()?
+                    .into_iter()
+                    .map(|r| (r.rel_path.clone(), r))
+                    .collect();
+                (files, true)
+            } else {
+                (BTreeMap::new(), false)
+            }
         };
+        if !schema_current {
+            return self.rebuild();
+        }
 
         let mut dirty_paths: Vec<String> = Vec::new();
         let mut seen_rel: BTreeSet<String> = BTreeSet::new();
@@ -475,6 +484,7 @@ impl Vault {
         }
 
         self.with_write_lock(|| {
+            self.ensure_index_schema_current_locked()?;
             let cfg =
                 load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
             let mut db = IndexDb::open_read_write(&db_path)?;
@@ -578,6 +588,7 @@ impl Vault {
             .filter(|h| !h.is_empty())
             .unwrap_or(default_heading);
         let preamble = parsed.preamble.clone();
+        let trailing_notes = parsed.trailing_notes.clone();
         let extra_lines: Vec<String> = parsed
             .frontmatter
             .extra_lines
@@ -779,10 +790,11 @@ impl Vault {
                 tags: existing_doc_tags,
                 extra_lines,
             };
-            let rendered = markdown::render_vault_markdown_with_preamble(
+            let rendered = markdown::render_vault_markdown_with_notes(
                 &meta,
                 &heading,
                 &preamble,
+                &trailing_notes,
                 &final_entries,
             );
             git::atomic_write_file(abs, rendered.as_bytes())?;
@@ -934,6 +946,7 @@ impl Vault {
 
         // Stage 3: Execute coordinated write under write.lock.
         self.with_write_lock(|| {
+            self.ensure_index_schema_current_locked()?;
             let mut cfg =
                 load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
             let mut db = IndexDb::open_read_write(&self.db_path())?;
@@ -1314,6 +1327,7 @@ impl Vault {
         );
 
         self.with_write_lock(|| {
+            self.ensure_index_schema_current_locked()?;
             let cfg =
                 load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
             let mut db = IndexDb::open_read_write(&self.db_path())?;
@@ -1445,6 +1459,7 @@ impl Vault {
         let now = time::format_rfc3339_utc(now_ms);
 
         self.with_write_lock(|| {
+            self.ensure_index_schema_current_locked()?;
             let cfg =
                 load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
             let mut db = IndexDb::open_read_write(&self.db_path())?;
@@ -1597,7 +1612,14 @@ impl Vault {
     /// Executes read-only multi-signal FTS5 recall with read-time
     /// worktree-scoped freshness overlay (never mutates SQLite when another
     /// branch/worktree has a different file hash).
+    ///
+    /// Runs strict `AND` matching first; only falls back to stopword-filtered
+    /// `OR` matching when the post-worktree-staleness/TTL-filtered `AND` result
+    /// set is empty.
     pub fn recall(&self, query: &RecallQuery, repo_dir: Option<&Path>) -> Result<Vec<RecallHit>> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
         self.sync_dirty_markdown()?;
 
         let project = repo_dir.map(git::resolve_project).transpose()?;
@@ -1606,56 +1628,55 @@ impl Vault {
             effective_query.project_id = project.as_ref().map(|p| p.project_id.clone());
         }
 
-        let ro = IndexDb::open_read_only(&self.db_path())?;
-        let mut hits = ro.search_fts(&effective_query)?;
+        // Fetch extra candidates from SQLite before read-time worktree staleness
+        // filtering so stale hits do not prematurely crowd out fresh ones.
+        let mut db_query = effective_query.clone();
+        db_query.limit = effective_query.limit.saturating_mul(4).clamp(64, 256);
 
+        let ro = IndexDb::open_read_only(&self.db_path())?;
         let now_ms = time::now_utc_ms();
         let mut hash_cache: HashMap<String, Option<String>> = HashMap::new();
-        for hit in &mut hits {
-            let (eff_freshness, note) =
-                evaluate_effective_freshness(&hit.entry, repo_dir, now_ms, &mut hash_cache);
-            if eff_freshness != hit.effective_freshness {
-                match (hit.effective_freshness, eff_freshness) {
-                    (Freshness::Fresh, Freshness::Stale) => {
-                        hit.score *= 0.65 / 1.15;
-                    }
-                    (Freshness::Fresh, Freshness::Expired) => {
-                        hit.score *= 0.35 / 1.15;
-                    }
-                    (Freshness::Stale, Freshness::Expired) => {
-                        hit.score *= 0.35 / 0.65;
-                    }
-                    _ => {}
-                }
-                hit.effective_freshness = eff_freshness;
-                if note.is_some() {
-                    hit.freshness_note = note;
-                }
-            } else if hit.freshness_note.is_none() && note.is_some() {
-                hit.freshness_note = note;
-            }
+
+        if effective_query.query.trim().is_empty() {
+            let raw_hits = ro.search_fts(&db_query)?;
+            return Ok(apply_worktree_overlay_and_filter(
+                raw_hits,
+                repo_dir,
+                &effective_query,
+                now_ms,
+                &mut hash_cache,
+            ));
         }
 
-        if !effective_query.include_history {
-            hits.retain(|h| h.effective_freshness != Freshness::Expired);
+        let and_raw = ro.search_fts_mode(&db_query, FtsQueryMode::And)?;
+        let and_hits = apply_worktree_overlay_and_filter(
+            and_raw,
+            repo_dir,
+            &effective_query,
+            now_ms,
+            &mut hash_cache,
+        );
+        if !and_hits.is_empty() {
+            return Ok(and_hits);
         }
 
-        if !effective_query.include_stale && !effective_query.include_history {
-            hits.retain(|h| h.effective_freshness != Freshness::Stale);
-        }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
-                .then_with(|| a.entry.id.cmp(&b.entry.id))
-        });
-        hits.truncate(effective_query.limit);
-        Ok(hits)
+        let or_raw = ro.search_fts_mode(&db_query, FtsQueryMode::Or)?;
+        Ok(apply_worktree_overlay_and_filter(
+            or_raw,
+            repo_dir,
+            &effective_query,
+            now_ms,
+            &mut hash_cache,
+        ))
     }
 
     /// Builds a deterministic, prompt-cache-safe L0/L1 session context bundle
     /// within `max_tokens` (strictly read-only on a clean vault).
+    ///
+    /// Preserves `created_at ASC` ordering within each section for prompt-cache
+    /// prefix stability while allocating deterministic per-section token quotas
+    /// with unused-budget spillover so large global rule sets cannot starve
+    /// project decisions, Lane A facts, or Lane C lessons.
     pub fn context(
         &self,
         repo_dir: Option<&Path>,
@@ -1704,22 +1725,25 @@ impl Vault {
             .cloned()
             .collect();
 
-        let all_project_decisions: Vec<MemoryEntry> = project_active
-            .iter()
-            .filter(|e| e.lane == Lane::B && !is_entry_expired(e, now_ms))
-            .cloned()
-            .collect();
-
         let mut hash_cache: HashMap<String, Option<String>> = HashMap::new();
-        let mut fresh_facts: Vec<(MemoryEntry, Option<String>)> = Vec::new();
-        let mut stale_facts: Vec<(MemoryEntry, Option<String>)> = Vec::new();
+        let mut all_project_decisions: Vec<(MemoryEntry, Freshness, Option<String>)> = Vec::new();
+        for entry in project_active.iter().filter(|e| e.lane == Lane::B) {
+            let (eff, note) =
+                evaluate_effective_freshness(entry, repo_dir, now_ms, &mut hash_cache);
+            if eff != Freshness::Expired {
+                all_project_decisions.push((entry.clone(), eff, note));
+            }
+        }
+
+        let mut fresh_facts: Vec<(MemoryEntry, Freshness, Option<String>)> = Vec::new();
+        let mut stale_facts: Vec<(MemoryEntry, Freshness, Option<String>)> = Vec::new();
         for entry in project_active.iter().filter(|e| e.lane == Lane::A) {
             let (eff, note) =
                 evaluate_effective_freshness(entry, repo_dir, now_ms, &mut hash_cache);
             if eff == Freshness::Fresh {
-                fresh_facts.push((entry.clone(), note));
+                fresh_facts.push((entry.clone(), eff, note));
             } else if eff == Freshness::Stale {
-                stale_facts.push((entry.clone(), note));
+                stale_facts.push((entry.clone(), eff, note));
             }
         }
         let mut all_project_facts = fresh_facts;
@@ -1758,100 +1782,80 @@ impl Vault {
             rendered.push('\n');
         }
 
-        let mut global_rules = Vec::new();
-        append_context_section(
-            &mut rendered,
-            "## Global Rules & Preferences",
-            &all_global_rules,
-            &mut global_rules,
-            budget,
-            |e| {
+        // Per-section quota weights (sum = 100 when all groups are active):
+        // Global Rules 25%, Project Decisions 30%, Project Facts 25%,
+        // Lessons/Advisories 20% (split 8%/12% when both global & project exist).
+        let (global_lessons_weight, project_advisories_weight) = match (
+            !all_global_lessons.is_empty(),
+            !all_project_advisories.is_empty(),
+        ) {
+            (true, true) => (8usize, 12usize),
+            (true, false) => (20usize, 0usize),
+            (false, true) => (0usize, 20usize),
+            (false, false) => (0usize, 0usize),
+        };
+
+        let global_rules_lines: Vec<String> = all_global_rules
+            .iter()
+            .map(|e| {
                 format!(
                     "- **{}**: {}\n",
                     single_line(&e.title),
                     compact_body(&e.body)
                 )
-            },
-        );
-
-        let mut global_lessons = Vec::new();
-        append_context_section(
-            &mut rendered,
-            "## Global Confirmed Lessons",
-            &all_global_lessons,
-            &mut global_lessons,
-            budget,
-            |e| {
+            })
+            .collect();
+        let global_lessons_lines: Vec<String> = all_global_lessons
+            .iter()
+            .map(|e| {
                 format!(
                     "- **{}**: {}\n",
                     single_line(&e.title),
                     compact_body(&e.body)
                 )
-            },
-        );
-
-        let mut project_decisions = Vec::new();
-        append_context_section(
-            &mut rendered,
-            "## Project Decisions",
-            &all_project_decisions,
-            &mut project_decisions,
-            budget,
-            |e| {
-                format!(
-                    "- **{}**: {}\n",
-                    single_line(&e.title),
-                    compact_body(&e.body)
-                )
-            },
-        );
-
-        let mut project_facts = Vec::new();
-        if !all_project_facts.is_empty() {
-            let section_header = "\n## Project Facts (Lane A)\n";
-            let mut wrote_header = false;
-            for (entry, note) in all_project_facts {
-                let badge = match note.as_deref() {
-                    Some(n) => format!("[{n}]"),
-                    None => "[FRESH]".to_string(),
-                };
-                let line = format!(
-                    "- {badge} **{}**: {}\n",
-                    single_line(&entry.title),
-                    compact_body(&entry.body)
-                );
-                let extra = if wrote_header {
-                    line.len()
-                } else {
-                    section_header.len() + line.len()
-                };
-                if markdown::estimate_tokens(&rendered) + extra.div_ceil(4) > budget
-                    && !project_facts.is_empty()
-                {
-                    break;
-                }
-                if !wrote_header
-                    && markdown::estimate_tokens(&rendered) + extra.div_ceil(4) > budget
-                {
-                    break;
-                }
-                if !wrote_header {
-                    rendered.push_str(section_header);
-                    wrote_header = true;
-                }
-                rendered.push_str(&line);
-                project_facts.push(entry);
-            }
-        }
-
-        let mut project_advisories = Vec::new();
-        append_context_section(
-            &mut rendered,
-            "## Project Lessons & Advisories (Lane C)",
-            &all_project_advisories,
-            &mut project_advisories,
-            budget,
-            |e| {
+            })
+            .collect();
+        let (project_decision_entries, project_decision_lines): (Vec<MemoryEntry>, Vec<String>) =
+            all_project_decisions
+                .into_iter()
+                .map(|(entry, eff, note)| {
+                    let line = if eff == Freshness::Stale {
+                        let badge = note.as_deref().unwrap_or("STALE");
+                        format!(
+                            "- [{badge}] **{}**: {}\n",
+                            single_line(&entry.title),
+                            compact_body(&entry.body)
+                        )
+                    } else {
+                        format!(
+                            "- **{}**: {}\n",
+                            single_line(&entry.title),
+                            compact_body(&entry.body)
+                        )
+                    };
+                    (entry, line)
+                })
+                .unzip();
+        let (project_fact_entries, project_fact_lines): (Vec<MemoryEntry>, Vec<String>) =
+            all_project_facts
+                .into_iter()
+                .map(|(entry, eff, note)| {
+                    let badge = match (eff, note.as_deref()) {
+                        (_, Some(n)) => format!("[{n}]"),
+                        (Freshness::Stale, None) => "[STALE]".to_string(),
+                        _ => "[FRESH]".to_string(),
+                    };
+                    let line = format!(
+                        "- {badge} **{}**: {}\n",
+                        single_line(&entry.title),
+                        compact_body(&entry.body)
+                    );
+                    (entry, line)
+                })
+                .unzip();
+        let project_advisory_lines: Vec<String> = all_project_advisories
+            .iter()
+            .map(|e| {
                 let tag =
                     if e.trust_tier == TrustTier::AgentConfirmed || e.kind == EntryKind::Lesson {
                         "[confirmed]"
@@ -1863,8 +1867,71 @@ impl Vault {
                     single_line(&e.title),
                     compact_body(&e.body)
                 )
-            },
-        );
+            })
+            .collect();
+
+        let mut plans = [
+            ContextSectionPlan::new(
+                "\n## Global Rules & Preferences\n",
+                25,
+                all_global_rules,
+                global_rules_lines,
+            ),
+            ContextSectionPlan::new(
+                "\n## Global Confirmed Lessons\n",
+                global_lessons_weight,
+                all_global_lessons,
+                global_lessons_lines,
+            ),
+            ContextSectionPlan::new(
+                "\n## Project Decisions\n",
+                30,
+                project_decision_entries,
+                project_decision_lines,
+            ),
+            ContextSectionPlan::new(
+                "\n## Project Facts (Lane A)\n",
+                25,
+                project_fact_entries,
+                project_fact_lines,
+            ),
+            ContextSectionPlan::new(
+                "\n## Project Lessons & Advisories (Lane C)\n",
+                project_advisories_weight,
+                all_project_advisories,
+                project_advisory_lines,
+            ),
+        ];
+
+        let omitted = allocate_context_sections(&mut plans, rendered.len(), budget);
+
+        for plan in &plans {
+            if plan.taken > 0 {
+                rendered.push_str(plan.header);
+                for line in &plan.lines[..plan.taken] {
+                    rendered.push_str(line);
+                }
+            }
+        }
+        if omitted > 0 {
+            let _ = writeln!(
+                rendered,
+                "\n(+{omitted} omitted; run memolatch recall \"<query>\")"
+            );
+        }
+
+        let [
+            global_rules_plan,
+            global_lessons_plan,
+            project_decisions_plan,
+            project_facts_plan,
+            project_advisories_plan,
+        ] = plans;
+        let global_rules = global_rules_plan.into_included_entries();
+        let global_lessons = global_lessons_plan.into_included_entries();
+        let project_decisions = project_decisions_plan.into_included_entries();
+        let project_facts = project_facts_plan.into_included_entries();
+        let project_advisories = project_advisories_plan.into_included_entries();
 
         let estimated_tokens = markdown::estimate_tokens(&rendered);
         let content_blake3 = git::blake3_bytes(rendered.as_bytes());
@@ -1930,256 +1997,266 @@ impl Vault {
     /// Deleting `.latch/index.sqlite` and calling `rebuild()` loses zero data
     /// and yields bit-identical `context()` and `recall()` outputs.
     pub fn rebuild(&self) -> Result<usize> {
-        self.with_write_lock(|| {
-            let cfg =
-                load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
-            let mut db = IndexDb::open_read_write(&self.db_path())?;
-            db.clear_derived_tables()?;
+        self.with_write_lock(|| self.rebuild_locked())
+    }
 
-            // 1. Restore SHA-256 audit_ledger from `.latch/audit.jsonl` if needed,
-            //    capturing historical `derived_from` edges and `confirm` session records.
-            let mut audit_derived_edges: Vec<LineageEdge> = Vec::new();
-            let mut audit_confirmations: Vec<(String, String, String)> = Vec::new();
-            replay_audit_jsonl_into_db(
-                &mut db,
-                &self.audit_jsonl_path(),
-                &mut audit_derived_edges,
-                &mut audit_confirmations,
-            )?;
+    fn ensure_index_schema_current_locked(&self) -> Result<()> {
+        let db_path = self.db_path();
+        if db_path.is_file()
+            && IndexDb::open_read_only(&db_path).is_ok_and(|ro| !ro.is_index_schema_current())
+        {
+            self.rebuild_locked()?;
+        }
+        Ok(())
+    }
 
-            // 2. Restore immutable evidence receipts from `inbox/`.
-            for top in ["global", "projects", "inbox"] {
-                reject_symlink(&self.root.join(top), top)?;
-            }
-            let inbox_dir = self.root.join("inbox");
-            if inbox_dir.is_dir() {
-                let mut inbox_files: Vec<PathBuf> = WalkDir::new(&inbox_dir)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_map(std::result::Result::ok)
-                    .filter(|e| e.file_type().is_file())
-                    .map(walkdir::DirEntry::into_path)
-                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-                    .collect();
-                inbox_files.sort();
-                for path in inbox_files {
-                    git::ensure_within_root(&inbox_dir, &path)?;
-                    let raw = read_bounded_string(&path, MAX_VAULT_FILE_BYTES)?;
-                    if let Ok(receipt) = serde_json::from_str::<InboxReceiptFile>(&raw) {
-                        // Reject receipts whose `inbox_path` escapes `<vault>/inbox`.
-                        if resolve_inbox_path(&self.root, &receipt.evidence.inbox_path).is_err() {
-                            continue;
-                        }
-                        db.insert_evidence_ref(&receipt.evidence)?;
+    fn rebuild_locked(&self) -> Result<usize> {
+        let cfg =
+            load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
+        let mut db = IndexDb::open_read_write(&self.db_path())?;
+        db.clear_derived_tables()?;
+
+        // 1. Restore SHA-256 audit_ledger from `.latch/audit.jsonl` if needed,
+        //    capturing historical `derived_from` edges and `confirm` session records.
+        let mut audit_derived_edges: Vec<LineageEdge> = Vec::new();
+        let mut audit_confirmations: Vec<(String, String, String)> = Vec::new();
+        replay_audit_jsonl_into_db(
+            &mut db,
+            &self.audit_jsonl_path(),
+            &mut audit_derived_edges,
+            &mut audit_confirmations,
+        )?;
+
+        // 2. Restore immutable evidence receipts from `inbox/`.
+        for top in ["global", "projects", "inbox"] {
+            reject_symlink(&self.root.join(top), top)?;
+        }
+        let inbox_dir = self.root.join("inbox");
+        if inbox_dir.is_dir() {
+            let mut inbox_files: Vec<PathBuf> = WalkDir::new(&inbox_dir)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+                .filter(|e| e.file_type().is_file())
+                .map(walkdir::DirEntry::into_path)
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            inbox_files.sort();
+            for path in inbox_files {
+                git::ensure_within_root(&inbox_dir, &path)?;
+                let raw = read_bounded_string(&path, MAX_VAULT_FILE_BYTES)?;
+                if let Ok(receipt) = serde_json::from_str::<InboxReceiptFile>(&raw) {
+                    // Reject receipts whose `inbox_path` escapes `<vault>/inbox`.
+                    if resolve_inbox_path(&self.root, &receipt.evidence.inbox_path).is_err() {
+                        continue;
                     }
+                    db.insert_evidence_ref(&receipt.evidence)?;
                 }
             }
+        }
 
-            // 3. Re-index all entry Markdown files under `global/` and `projects/`.
-            let md_files = discover_entry_markdown_files(&self.root);
-            let now_ms = time::now_utc_ms();
+        // 3. Re-index all entry Markdown files under `global/` and `projects/`.
+        let md_files = discover_entry_markdown_files(&self.root);
+        let now_ms = time::now_utc_ms();
 
-            let mut all_entries: Vec<MemoryEntry> = Vec::new();
-            let mut edges_to_restore: Vec<LineageEdge> = Vec::new();
+        let mut all_entries: Vec<MemoryEntry> = Vec::new();
+        let mut edges_to_restore: Vec<LineageEdge> = Vec::new();
 
-            for (rel, abs) in &md_files {
-                git::ensure_within_root(&self.root, abs)?;
-                let bytes = read_bounded_bytes(abs, MAX_VAULT_FILE_BYTES)?;
-                let content = String::from_utf8(bytes.clone()).map_err(|err| {
-                    MemolatchError::Serialization(format!(
-                        "vault Markdown file '{rel}' is not valid UTF-8: {err}"
-                    ))
-                })?;
-                let parsed = markdown::parse_vault_markdown(&content)?;
-                let (scope, project_id, project_slug, file_kind, _, _) =
-                    infer_file_context(rel, &parsed.frontmatter, &cfg);
+        for (rel, abs) in &md_files {
+            git::ensure_within_root(&self.root, abs)?;
+            let bytes = read_bounded_bytes(abs, MAX_VAULT_FILE_BYTES)?;
+            let content = String::from_utf8(bytes.clone()).map_err(|err| {
+                MemolatchError::Serialization(format!(
+                    "vault Markdown file '{rel}' is not valid UTF-8: {err}"
+                ))
+            })?;
+            let parsed = markdown::parse_vault_markdown(&content)?;
+            let (scope, project_id, project_slug, file_kind, _, _) =
+                infer_file_context(rel, &parsed.frontmatter, &cfg);
 
-                // Deterministic timestamp for untagged freehand sections so consecutive
-                // rebuild() calls produce byte-identical output without mutating disk.
-                let file_meta = fs::metadata(abs)?;
-                let deterministic_ts = parsed
-                    .frontmatter
-                    .get_str("updated_at")
-                    .filter(|ts| time::parse_rfc3339_utc(ts).is_ok())
-                    .map_or_else(
-                        || time::format_rfc3339_utc(file_mtime_ns(&file_meta) / 1_000_000),
-                        ToString::to_string,
-                    );
-                let mut freehand_occurrences: HashMap<String, usize> = HashMap::new();
+            // Deterministic timestamp for untagged freehand sections so consecutive
+            // rebuild() calls produce byte-identical output without mutating disk.
+            let file_meta = fs::metadata(abs)?;
+            let deterministic_ts = parsed
+                .frontmatter
+                .get_str("updated_at")
+                .filter(|ts| time::parse_rfc3339_utc(ts).is_ok())
+                .map_or_else(
+                    || time::format_rfc3339_utc(file_mtime_ns(&file_meta) / 1_000_000),
+                    ToString::to_string,
+                );
+            let mut freehand_occurrences: HashMap<String, usize> = HashMap::new();
 
-                for section in parsed.sections {
-                    match section {
-                        ParsedSection::Entry(block) => {
-                            let mut entry = block.into_memory_entry(
-                                scope,
-                                project_id.clone(),
-                                project_slug.clone(),
-                                Some(rel.clone()),
-                            );
-                            let norm_title = single_line(&entry.title);
-                            let Ok(clean_title) = sanitize::sanitize_for_write(&norm_title) else {
-                                continue;
-                            };
-                            let Ok(clean_body) = sanitize::sanitize_for_write(&entry.body) else {
-                                continue;
-                            };
-                            let mut dirty_entry = clean_title.redacted_count > 0
-                                || clean_title.stripped_count > 0
-                                || clean_title.sanitized_text != entry.title
-                                || clean_body.redacted_count > 0
-                                || clean_body.stripped_count > 0;
-                            if dirty_entry {
-                                entry.title = clean_title.sanitized_text;
-                                entry.body = clean_body.sanitized_text;
-                                entry.wikilinks = markdown::extract_wikilinks(&format!(
-                                    "{}\n{}",
-                                    entry.title, entry.body
-                                ));
-                            }
-
-                            let mut tags_ok = true;
-                            let mut clean_tags: Vec<String> = Vec::with_capacity(entry.tags.len());
-                            for raw_tag in &entry.tags {
-                                if let Ok(out) = sanitize::sanitize_for_write(raw_tag) {
-                                    if out.redacted_count > 0 || out.stripped_count > 0 {
-                                        dirty_entry = true;
-                                    }
-                                    clean_tags.push(out.sanitized_text);
-                                } else {
-                                    tags_ok = false;
-                                    break;
-                                }
-                            }
-                            if !tags_ok {
-                                continue;
-                            }
-                            entry.tags = clean_tags;
-
-                            let mut anchors_ok = true;
-                            for anchor in &mut entry.anchors {
-                                if let Ok(out) = sanitize::sanitize_for_write(&anchor.path) {
-                                    if out.redacted_count > 0 || out.stripped_count > 0 {
-                                        dirty_entry = true;
-                                    }
-                                    anchor.path = out.sanitized_text;
-                                } else {
-                                    anchors_ok = false;
-                                    break;
-                                }
-                            }
-                            if !anchors_ok {
-                                continue;
-                            }
-                            if dirty_entry {
-                                entry.content_blake3 = Some(git::blake3_bytes(
-                                    markdown::render_entry_block(&entry).as_bytes(),
-                                ));
-                            }
-                            if let Some(ref sup) = entry.supersedes_id {
-                                edges_to_restore.push(LineageEdge {
-                                    from_id: entry.id.clone(),
-                                    to_id: sup.clone(),
-                                    relation: LineageRelation::Supersedes,
-                                    created_at: entry.created_at.clone(),
-                                });
-                            }
-                            for ev_id in &entry.evidence_refs {
-                                edges_to_restore.push(LineageEdge {
-                                    from_id: ev_id.clone(),
-                                    to_id: entry.id.clone(),
-                                    relation: LineageRelation::Grounds,
-                                    created_at: entry.created_at.clone(),
-                                });
-                            }
-                            all_entries.push(entry);
-                        }
-                        ParsedSection::HumanFreehand { title, body } => {
-                            let norm_title = single_line(&title);
-                            let Ok(clean_title_out) = sanitize::sanitize_for_write(&norm_title)
-                            else {
-                                // Quarantine/skip blocked freehand injection without mutating Markdown.
-                                continue;
-                            };
-                            let Ok(clean_body_out) = sanitize::sanitize_for_write(&body) else {
-                                continue;
-                            };
-                            let clean_title = clean_title_out.sanitized_text;
-                            let clean_body = clean_body_out.sanitized_text;
-                            let occ = freehand_occurrences.entry(clean_title.clone()).or_insert(0);
-                            let occurrence_index = *occ;
-                            *occ = occ.saturating_add(1);
-
-                            let stable_id =
-                                deterministic_freehand_id(rel, &clean_title, occurrence_index);
-                            let kind = if file_kind == "preferences" {
-                                EntryKind::Preference
-                            } else {
-                                EntryKind::Decision
-                            };
-                            let wikilinks = markdown::extract_wikilinks(&format!(
-                                "{clean_title}\n{clean_body}"
+            for section in parsed.sections {
+                match section {
+                    ParsedSection::Entry(block) => {
+                        let mut entry = block.into_memory_entry(
+                            scope,
+                            project_id.clone(),
+                            project_slug.clone(),
+                            Some(rel.clone()),
+                        );
+                        let norm_title = single_line(&entry.title);
+                        let Ok(clean_title) = sanitize::sanitize_for_write(&norm_title) else {
+                            continue;
+                        };
+                        let Ok(clean_body) = sanitize::sanitize_for_write(&entry.body) else {
+                            continue;
+                        };
+                        let mut dirty_entry = clean_title.redacted_count > 0
+                            || clean_title.stripped_count > 0
+                            || clean_title.sanitized_text != entry.title
+                            || clean_body.redacted_count > 0
+                            || clean_body.stripped_count > 0;
+                        if dirty_entry {
+                            entry.title = clean_title.sanitized_text;
+                            entry.body = clean_body.sanitized_text;
+                            entry.wikilinks = markdown::extract_wikilinks(&format!(
+                                "{}\n{}",
+                                entry.title, entry.body
                             ));
-                            let mut entry = MemoryEntry {
-                                id: stable_id,
-                                lane: Lane::B,
-                                kind,
-                                scope,
-                                project_id: project_id.clone(),
-                                project_slug: project_slug.clone(),
-                                title: clean_title,
-                                body: clean_body,
-                                tags: Vec::new(),
-                                wikilinks,
-                                trust_tier: TrustTier::HumanVerified,
-                                status: EntryStatus::Active,
-                                freshness: Freshness::Fresh,
-                                source_system: SourceSystem::Obsidian,
-                                actor_harness: Some("obsidian".to_string()),
-                                orchestrator: None,
-                                session_id: None,
-                                worktree_branch: None,
-                                worktree_head_sha: None,
-                                anchors: Vec::new(),
-                                evidence_refs: Vec::new(),
-                                supersedes_id: None,
-                                superseded_by_id: None,
-                                confirmed_sessions: Vec::new(),
-                                ttl_seconds: None,
-                                created_at: deterministic_ts.clone(),
-                                updated_at: deterministic_ts.clone(),
-                                verified_at: Some(deterministic_ts.clone()),
-                                expires_at: None,
-                                source_file: Some(rel.clone()),
-                                content_blake3: None,
-                            };
+                        }
+
+                        let mut tags_ok = true;
+                        let mut clean_tags: Vec<String> = Vec::with_capacity(entry.tags.len());
+                        for raw_tag in &entry.tags {
+                            if let Ok(out) = sanitize::sanitize_for_write(raw_tag) {
+                                if out.redacted_count > 0 || out.stripped_count > 0 {
+                                    dirty_entry = true;
+                                }
+                                clean_tags.push(out.sanitized_text);
+                            } else {
+                                tags_ok = false;
+                                break;
+                            }
+                        }
+                        if !tags_ok {
+                            continue;
+                        }
+                        entry.tags = clean_tags;
+
+                        let mut anchors_ok = true;
+                        for anchor in &mut entry.anchors {
+                            if let Ok(out) = sanitize::sanitize_for_write(&anchor.path) {
+                                if out.redacted_count > 0 || out.stripped_count > 0 {
+                                    dirty_entry = true;
+                                }
+                                anchor.path = out.sanitized_text;
+                            } else {
+                                anchors_ok = false;
+                                break;
+                            }
+                        }
+                        if !anchors_ok {
+                            continue;
+                        }
+                        if dirty_entry {
                             entry.content_blake3 = Some(git::blake3_bytes(
                                 markdown::render_entry_block(&entry).as_bytes(),
                             ));
-                            all_entries.push(entry);
                         }
+                        if let Some(ref sup) = entry.supersedes_id {
+                            edges_to_restore.push(LineageEdge {
+                                from_id: entry.id.clone(),
+                                to_id: sup.clone(),
+                                relation: LineageRelation::Supersedes,
+                                created_at: entry.created_at.clone(),
+                            });
+                        }
+                        for ev_id in &entry.evidence_refs {
+                            edges_to_restore.push(LineageEdge {
+                                from_id: ev_id.clone(),
+                                to_id: entry.id.clone(),
+                                relation: LineageRelation::Grounds,
+                                created_at: entry.created_at.clone(),
+                            });
+                        }
+                        all_entries.push(entry);
+                    }
+                    ParsedSection::HumanFreehand { title, body } => {
+                        let norm_title = single_line(&title);
+                        let Ok(clean_title_out) = sanitize::sanitize_for_write(&norm_title) else {
+                            // Quarantine/skip blocked freehand injection without mutating Markdown.
+                            continue;
+                        };
+                        let Ok(clean_body_out) = sanitize::sanitize_for_write(&body) else {
+                            continue;
+                        };
+                        let clean_title = clean_title_out.sanitized_text;
+                        let clean_body = clean_body_out.sanitized_text;
+                        let occ = freehand_occurrences.entry(clean_title.clone()).or_insert(0);
+                        let occurrence_index = *occ;
+                        *occ = occ.saturating_add(1);
+
+                        let stable_id =
+                            deterministic_freehand_id(rel, &clean_title, occurrence_index);
+                        let kind = if file_kind == "preferences" {
+                            EntryKind::Preference
+                        } else {
+                            EntryKind::Decision
+                        };
+                        let wikilinks =
+                            markdown::extract_wikilinks(&format!("{clean_title}\n{clean_body}"));
+                        let mut entry = MemoryEntry {
+                            id: stable_id,
+                            lane: Lane::B,
+                            kind,
+                            scope,
+                            project_id: project_id.clone(),
+                            project_slug: project_slug.clone(),
+                            title: clean_title,
+                            body: clean_body,
+                            tags: Vec::new(),
+                            wikilinks,
+                            trust_tier: TrustTier::HumanVerified,
+                            status: EntryStatus::Active,
+                            freshness: Freshness::Fresh,
+                            source_system: SourceSystem::Obsidian,
+                            actor_harness: Some("obsidian".to_string()),
+                            orchestrator: None,
+                            session_id: None,
+                            worktree_branch: None,
+                            worktree_head_sha: None,
+                            anchors: Vec::new(),
+                            evidence_refs: Vec::new(),
+                            supersedes_id: None,
+                            superseded_by_id: None,
+                            confirmed_sessions: Vec::new(),
+                            ttl_seconds: None,
+                            created_at: deterministic_ts.clone(),
+                            updated_at: deterministic_ts.clone(),
+                            verified_at: Some(deterministic_ts.clone()),
+                            expires_at: None,
+                            source_file: Some(rel.clone()),
+                            content_blake3: None,
+                        };
+                        entry.content_blake3 = Some(git::blake3_bytes(
+                            markdown::render_entry_block(&entry).as_bytes(),
+                        ));
+                        all_entries.push(entry);
                     }
                 }
-
-                record_vault_file_stat(&mut db, abs, rel, &bytes, now_ms)?;
             }
 
-            let count = db.upsert_memories_batch(&all_entries)?;
+            record_vault_file_stat(&mut db, abs, rel, &bytes, now_ms)?;
+        }
 
-            if !audit_confirmations.is_empty() {
-                let confirm_mutation = VaultMutation {
-                    confirmations: audit_confirmations,
-                    ..VaultMutation::default()
-                };
-                let _ = db.commit_vault_mutation(&confirm_mutation);
-            }
+        let count = db.upsert_memories_batch(&all_entries)?;
 
-            edges_to_restore.extend(audit_derived_edges);
-            for edge in &edges_to_restore {
-                let _ = db.add_lineage_edge(edge);
-            }
+        if !audit_confirmations.is_empty() {
+            let confirm_mutation = VaultMutation {
+                confirmations: audit_confirmations,
+                ..VaultMutation::default()
+            };
+            let _ = db.commit_vault_mutation(&confirm_mutation);
+        }
 
-            Ok(count)
-        })
+        edges_to_restore.extend(audit_derived_edges);
+        for edge in &edges_to_restore {
+            let _ = db.add_lineage_edge(edge);
+        }
+
+        Ok(count)
     }
 
     /// Runs `memolatch doctor`'s live storage integrity check: verifies the
@@ -2539,9 +2616,9 @@ fn infer_file_context(
 }
 
 /// Renders `entries` canonically for `rel_path` (preserving user-authored
-/// frontmatter `extra_lines`, `# Heading`, and `preamble` prose), atomically
-/// writes the file to disk, and returns its new [`VaultFileRecord`] without
-/// touching SQLite.
+/// frontmatter `extra_lines`, `# Heading`, `preamble`, and `trailing_notes`
+/// prose), atomically writes the file to disk, and returns its new
+/// [`VaultFileRecord`] without touching SQLite.
 fn write_planned_markdown_file(
     vault_root: &Path,
     cfg: &VaultConfig,
@@ -2552,29 +2629,40 @@ fn write_planned_markdown_file(
 ) -> Result<VaultFileRecord> {
     let abs = git::ensure_within_root(vault_root, Path::new(rel_path))?;
 
-    let (existing_extra_lines, existing_heading, existing_preamble, existing_tags) =
-        if abs.is_file() {
-            let existing_raw = read_bounded_string(&abs, MAX_VAULT_FILE_BYTES)?;
-            match markdown::parse_vault_markdown(&existing_raw) {
-                Ok(parsed) => {
-                    let extras = parsed
-                        .frontmatter
-                        .extra_lines
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect();
-                    let tags = parsed
-                        .frontmatter
-                        .get_list("tags")
-                        .map(|items| items.iter().map(ToString::to_string).collect())
-                        .unwrap_or_default();
-                    (extras, parsed.heading, parsed.preamble, tags)
-                }
-                Err(_) => (Vec::new(), None, String::new(), Vec::new()),
+    let (
+        existing_extra_lines,
+        existing_heading,
+        existing_preamble,
+        existing_trailing_notes,
+        existing_tags,
+    ) = if abs.is_file() {
+        let existing_raw = read_bounded_string(&abs, MAX_VAULT_FILE_BYTES)?;
+        match markdown::parse_vault_markdown(&existing_raw) {
+            Ok(parsed) => {
+                let extras = parsed
+                    .frontmatter
+                    .extra_lines
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let tags = parsed
+                    .frontmatter
+                    .get_list("tags")
+                    .map(|items| items.iter().map(ToString::to_string).collect())
+                    .unwrap_or_default();
+                (
+                    extras,
+                    parsed.heading,
+                    parsed.preamble,
+                    parsed.trailing_notes,
+                    tags,
+                )
             }
-        } else {
-            (Vec::new(), None, String::new(), Vec::new())
-        };
+            Err(_) => (Vec::new(), None, String::new(), String::new(), Vec::new()),
+        }
+    } else {
+        (Vec::new(), None, String::new(), String::new(), Vec::new())
+    };
 
     let empty_fm = markdown::ParsedFrontmatter {
         has_frontmatter: false,
@@ -2608,8 +2696,13 @@ fn write_planned_markdown_file(
     let heading = existing_heading
         .filter(|h| !h.is_empty())
         .unwrap_or(default_heading);
-    let rendered =
-        markdown::render_vault_markdown_with_preamble(&meta, &heading, &existing_preamble, entries);
+    let rendered = markdown::render_vault_markdown_with_notes(
+        &meta,
+        &heading,
+        &existing_preamble,
+        &existing_trailing_notes,
+        entries,
+    );
     git::atomic_write_file(&abs, rendered.as_bytes())?;
     build_vault_file_stat(&abs, rel_path, rendered.as_bytes(), now_ms)
 }
@@ -2861,8 +2954,65 @@ fn is_entry_expired(entry: &MemoryEntry, now_ms: i64) -> bool {
         .is_some_and(|exp_ms| exp_ms <= now_ms)
 }
 
+/// Applies read-time worktree freshness overlay and TTL/staleness filtering to
+/// candidate FTS5 hits, rescaling scores accurately by lane weight and sorting
+/// deterministically before truncating to `query.limit`.
+fn apply_worktree_overlay_and_filter(
+    mut hits: Vec<RecallHit>,
+    repo_dir: Option<&Path>,
+    query: &RecallQuery,
+    now_ms: i64,
+    hash_cache: &mut HashMap<String, Option<String>>,
+) -> Vec<RecallHit> {
+    for hit in &mut hits {
+        let (eff_freshness, note) =
+            evaluate_effective_freshness(&hit.entry, repo_dir, now_ms, hash_cache);
+        if eff_freshness != hit.effective_freshness {
+            let old_w = crate::db::lane_freshness_weight(
+                hit.entry.lane,
+                hit.entry.trust_tier,
+                hit.effective_freshness,
+            );
+            let new_w = crate::db::lane_freshness_weight(
+                hit.entry.lane,
+                hit.entry.trust_tier,
+                eff_freshness,
+            );
+            if old_w > 0.0 {
+                hit.score *= new_w / old_w;
+            }
+            hit.effective_freshness = eff_freshness;
+            if note.is_some() {
+                hit.freshness_note = note;
+            }
+        } else if hit.freshness_note.is_none() && note.is_some() {
+            hit.freshness_note = note;
+        }
+    }
+
+    if !query.include_history {
+        hits.retain(|h| h.effective_freshness != Freshness::Expired);
+    }
+
+    if !query.include_stale && !query.include_history {
+        hits.retain(|h| h.effective_freshness != Freshness::Stale);
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.entry.updated_at.cmp(&a.entry.updated_at))
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+    hits.truncate(query.limit);
+    hits
+}
+
 /// Evaluates read-time TTL expiration and worktree-scoped freshness for an
 /// entry purely in memory without mutating SQLite (Mechanism 3).
+///
+/// Continues evaluating any non-empty BLAKE3 file anchors even if a `facts.md`
+/// entry was promoted to `Lane::B` by a human edit in Obsidian.
 fn evaluate_effective_freshness(
     entry: &MemoryEntry,
     repo_dir: Option<&Path>,
@@ -2887,10 +3037,6 @@ fn evaluate_effective_freshness(
         return (entry.freshness, None);
     }
 
-    if entry.lane != Lane::A {
-        return (Freshness::Fresh, None);
-    }
-
     let Some(wt_dir) = repo_dir else {
         return (Freshness::Fresh, None);
     };
@@ -2902,6 +3048,9 @@ fn evaluate_effective_freshness(
         let Some(ref expected_b3) = anchor.blake3 else {
             continue;
         };
+        if expected_b3.is_empty() {
+            continue;
+        }
         let norm = normalize_rel_path(&anchor.path);
         let actual = hash_cache
             .entry(norm.clone())
@@ -2964,38 +3113,200 @@ fn encode_crockford_u128(mut val: u128) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn append_context_section<F>(
-    rendered: &mut String,
-    header: &str,
-    candidates: &[MemoryEntry],
-    included: &mut Vec<MemoryEntry>,
-    budget: usize,
-    fmt_line: F,
-) where
-    F: Fn(&MemoryEntry) -> String,
-{
-    if candidates.is_empty() {
-        return;
+struct ContextSectionPlan {
+    header: &'static str,
+    weight: usize,
+    entries: Vec<MemoryEntry>,
+    lines: Vec<String>,
+    taken: usize,
+    used_bytes: usize,
+}
+
+impl ContextSectionPlan {
+    const fn new(
+        header: &'static str,
+        weight: usize,
+        entries: Vec<MemoryEntry>,
+        lines: Vec<String>,
+    ) -> Self {
+        Self {
+            header,
+            weight,
+            entries,
+            lines,
+            taken: 0,
+            used_bytes: 0,
+        }
     }
-    let section_header = format!("\n{header}\n");
-    let mut wrote_header = false;
-    for entry in candidates {
-        let line = fmt_line(entry);
-        let extra = if wrote_header {
-            line.len()
+
+    fn next_cost(&self) -> Option<usize> {
+        let line = self.lines.get(self.taken)?;
+        if self.taken == 0 {
+            Some(self.header.len().saturating_add(line.len()))
         } else {
-            section_header.len() + line.len()
-        };
-        if markdown::estimate_tokens(rendered) + extra.div_ceil(4) > budget {
+            Some(line.len())
+        }
+    }
+
+    fn take_one(&mut self) -> Option<usize> {
+        let cost = self.next_cost()?;
+        self.taken = self.taken.saturating_add(1);
+        self.used_bytes = self.used_bytes.saturating_add(cost);
+        Some(cost)
+    }
+
+    fn full_bytes(&self) -> usize {
+        if self.lines.is_empty() {
+            0
+        } else {
+            self.header
+                .len()
+                .saturating_add(self.lines.iter().map(String::len).sum::<usize>())
+        }
+    }
+
+    fn into_included_entries(mut self) -> Vec<MemoryEntry> {
+        self.entries.truncate(self.taken);
+        self.entries
+    }
+}
+
+/// Allocates deterministic per-section byte quotas out of `budget` tokens
+/// (`budget * 4` bytes, matching `markdown::estimate_tokens`) with unused-budget
+/// spillover across sections, returning the count of omitted active entries.
+fn allocate_context_sections(
+    plans: &mut [ContextSectionPlan],
+    header_bytes: usize,
+    budget_tokens: usize,
+) -> usize {
+    let budget_bytes = budget_tokens.saturating_mul(4);
+    let total_candidates: usize = plans.iter().map(|p| p.entries.len()).sum();
+    if total_candidates == 0 {
+        return 0;
+    }
+
+    let total_needed_bytes = header_bytes.saturating_add(
+        plans
+            .iter()
+            .map(ContextSectionPlan::full_bytes)
+            .sum::<usize>(),
+    );
+    if total_needed_bytes <= budget_bytes {
+        for plan in plans.iter_mut() {
+            plan.taken = plan.entries.len();
+            plan.used_bytes = plan.full_bytes();
+        }
+        return 0;
+    }
+
+    let max_footer_bytes =
+        format!("\n(+{total_candidates} omitted; run memolatch recall \"<query>\")\n").len();
+    let sections_budget = budget_bytes
+        .saturating_sub(header_bytes)
+        .saturating_sub(max_footer_bytes);
+    let mut remaining = sections_budget;
+
+    // Pass 1: Guaranteed weighted per-section quotas in `created_at ASC` order.
+    let active_weight_sum: usize = plans
+        .iter()
+        .filter(|p| !p.entries.is_empty())
+        .map(|p| p.weight)
+        .sum();
+    if active_weight_sum > 0 {
+        for plan in plans.iter_mut() {
+            if plan.entries.is_empty() || plan.weight == 0 {
+                continue;
+            }
+            let quota = scaled_quota(sections_budget, plan.weight, active_weight_sum);
+            while let Some(cost) = plan.next_cost() {
+                if plan.used_bytes.saturating_add(cost) <= quota && cost <= remaining {
+                    plan.take_one();
+                    remaining = remaining.saturating_sub(cost);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 1.5: Zero-starvation floor — ensure any non-empty section whose base
+    // quota was slightly smaller than `header + first_entry` gets its first entry
+    // before already-populated sections absorb spillover budget.
+    for plan in plans.iter_mut() {
+        if !plan.entries.is_empty()
+            && plan.taken == 0
+            && let Some(cost) = plan.next_cost()
+            && cost <= remaining
+        {
+            plan.take_one();
+            remaining = remaining.saturating_sub(cost);
+        }
+    }
+
+    // Pass 2: Proportional unused-budget spillover rounds across unsaturated sections.
+    while remaining > 0 {
+        let spill_weight_sum: usize = plans
+            .iter()
+            .filter(|p| p.taken < p.entries.len() && p.weight > 0)
+            .map(|p| p.weight)
+            .sum();
+        if spill_weight_sum == 0 {
             break;
         }
-        if !wrote_header {
-            rendered.push_str(&section_header);
-            wrote_header = true;
+        let round_remaining = remaining;
+        let mut made_progress = false;
+        for plan in plans.iter_mut() {
+            if plan.taken >= plan.entries.len() || plan.weight == 0 {
+                continue;
+            }
+            let extra_quota = scaled_quota(round_remaining, plan.weight, spill_weight_sum);
+            let mut spent_this_round = 0usize;
+            while let Some(cost) = plan.next_cost() {
+                if spent_this_round.saturating_add(cost) <= extra_quota && cost <= remaining {
+                    plan.take_one();
+                    spent_this_round = spent_this_round.saturating_add(cost);
+                    remaining = remaining.saturating_sub(cost);
+                    made_progress = true;
+                } else {
+                    break;
+                }
+            }
         }
-        rendered.push_str(&line);
-        included.push(entry.clone());
+        if !made_progress {
+            break;
+        }
     }
+
+    // Pass 3: Deterministic tail spillover for residual bytes smaller than a split.
+    while remaining > 0 {
+        let mut made_progress = false;
+        for plan in plans.iter_mut() {
+            if let Some(cost) = plan.next_cost()
+                && cost <= remaining
+            {
+                plan.take_one();
+                remaining = remaining.saturating_sub(cost);
+                made_progress = true;
+            }
+        }
+        if !made_progress {
+            break;
+        }
+    }
+
+    let included: usize = plans.iter().map(|p| p.taken).sum();
+    total_candidates.saturating_sub(included)
+}
+
+fn scaled_quota(total: usize, weight: usize, weight_sum: usize) -> usize {
+    if weight_sum == 0 {
+        return 0;
+    }
+    let num = u128::try_from(total)
+        .unwrap_or(0)
+        .saturating_mul(u128::try_from(weight).unwrap_or(0));
+    let den = u128::try_from(weight_sum).unwrap_or(1);
+    usize::try_from(num / den).unwrap_or(usize::MAX)
 }
 
 fn normalize_rel_path(raw: &str) -> String {

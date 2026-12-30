@@ -1366,3 +1366,170 @@ fn stop_transcript_path_rejects_credential_config_files_and_unc_paths() {
         .unwrap();
     assert!(body.contains("Codex verified blue-team transcript guard."));
 }
+
+#[test]
+fn cursor_version_suppresses_claude_code_only_when_cursor_hooks_wired_and_captures_post_tool() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_fake_git_repo(&repo);
+
+    let vault_root = home.join(".memolatch");
+    let vault = init_seeded_vault(&vault_root, &repo);
+    let bin = tmp.path().join("memolatch");
+    fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let mut env = OsEnv::for_test(home.clone());
+    env.cursor_version = Some("0.50.0".to_owned());
+
+    // 1. CURSOR_VERSION set, but ~/.cursor/hooks.json is ABSENT -> ClaudeCode MUST NOT be suppressed!
+    let claude_absent = handle_hook(
+        &vault,
+        &env,
+        HookEvent::SessionStart,
+        HarnessId::ClaudeCode,
+        &json!({"session_id": "cursor-absent-1", "cwd": repo.to_string_lossy()}).to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(!claude_absent.suppressed);
+    assert!(claude_absent.additional_context.is_some());
+
+    // 2. ~/.cursor/hooks.json exists with ONLY foreign user hook (no MemoLatch) -> STILL NOT suppressed!
+    let cursor_hooks_path = home.join(".cursor").join("hooks.json");
+    fs::write(
+        &cursor_hooks_path,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "hooks": {
+                "stop": [{ "command": "echo user-only-hook", "timeout": 5 }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let claude_foreign_only = handle_hook(
+        &vault,
+        &env,
+        HookEvent::SessionStart,
+        HarnessId::ClaudeCode,
+        &json!({"session_id": "cursor-foreign-1", "cwd": repo.to_string_lossy()}).to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(!claude_foreign_only.suppressed);
+    assert!(claude_foreign_only.additional_context.is_some());
+
+    // 3. Wire Cursor via connect_harnesses -> installs MemoLatch hooks incl. postToolUse
+    connect_harnesses(&env, &vault_root, &bin, &[HarnessId::Cursor]).unwrap();
+    let wired_cursor: JsonValue =
+        serde_json::from_str(&fs::read_to_string(&cursor_hooks_path).unwrap()).unwrap();
+    assert!(wired_cursor["hooks"]["postToolUse"].is_array());
+    assert!(wired_cursor["hooks"].get("beforeSubmitPrompt").is_none());
+
+    // Now with CURSOR_VERSION set AND ~/.cursor/hooks.json wired, ClaudeCode IS suppressed cleanly ({})!
+    for event in [
+        HookEvent::SessionStart,
+        HookEvent::PostTool,
+        HookEvent::Stop,
+    ] {
+        let sup = handle_hook(
+            &vault,
+            &env,
+            event,
+            HarnessId::ClaudeCode,
+            &json!({
+                "session_id": "cursor-double-fire-1",
+                "cwd": repo.to_string_lossy(),
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"exit_code": 0},
+                "last_assistant_message": "finished"
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            sup.suppressed,
+            "expected ClaudeCode {event} to be suppressed under CURSOR_VERSION"
+        );
+        assert!(sup.recorded_ref_id.is_none());
+        assert_eq!(
+            render_hook_stdout(HarnessId::ClaudeCode, event, &sup).unwrap(),
+            "{}"
+        );
+    }
+
+    // 4. Cursor itself is NOT suppressed under CURSOR_VERSION, and postToolUse captures Lane A receipts!
+    let cursor_start = handle_hook(
+        &vault,
+        &env,
+        HookEvent::SessionStart,
+        HarnessId::Cursor,
+        &json!({
+            "conversation_id": "cursor-live-1",
+            "workspace_roots": [repo.to_string_lossy()]
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(!cursor_start.suppressed);
+    assert!(cursor_start.additional_context.is_some());
+
+    let cursor_post = handle_hook(
+        &vault,
+        &env,
+        HookEvent::PostTool,
+        HarnessId::Cursor,
+        &json!({
+            "conversation_id": "cursor-live-1",
+            "workspace_roots": [repo.to_string_lossy()],
+            "tool_name": "run_terminal_cmd",
+            "tool_use_id": "cursor-tu-1",
+            "tool_input": { "command": "cargo test -p memolatch-core" },
+            "tool_output": { "exit_code": 0, "stdout": "test result: ok. 15 passed" }
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(!cursor_post.suppressed);
+    let (cursor_ev, cursor_body) = vault
+        .read_ref(cursor_post.recorded_ref_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(cursor_ev.actor_harness.as_deref(), Some("cursor"));
+    assert_eq!(cursor_ev.source_system, SourceSystem::TestRunner);
+    assert!(cursor_body.contains("15 passed"));
+
+    // 5. Copilot CLI postToolUse with stringified toolArgs & toolResult captures Lane A receipt
+    let copilot_post = handle_hook(
+        &vault,
+        &env,
+        HookEvent::PostTool,
+        HarnessId::CopilotCli,
+        &json!({
+            "sessionId": "copilot-live-1",
+            "cwd": repo.to_string_lossy(),
+            "toolName": "bash",
+            "toolCallId": "copilot-tc-1",
+            "toolArgs": "{\"command\":\"pytest tests/api\"}",
+            "toolResult": { "resultType": "success", "textResultForLlm": "8 passed in 0.2s" }
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(!copilot_post.suppressed);
+    let (copilot_ev, copilot_body) = vault
+        .read_ref(copilot_post.recorded_ref_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(copilot_ev.actor_harness.as_deref(), Some("copilot-cli"));
+    assert_eq!(copilot_ev.source_system, SourceSystem::TestRunner);
+    assert_eq!(copilot_ev.command.as_deref(), Some("pytest tests/api"));
+    assert!(copilot_body.contains("8 passed in 0.2s"));
+}

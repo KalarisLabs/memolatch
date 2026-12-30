@@ -1,8 +1,8 @@
 use std::thread;
 
 use memolatch_core::db::{
-    GENESIS_PREV_HASH, HOOK_DEDUP_MAX_ROWS, HarnessStateRecord, IndexDb, VaultFileRecord,
-    compute_audit_entry_hash,
+    GENESIS_PREV_HASH, HOOK_DEDUP_MAX_ROWS, HarnessStateRecord, INDEX_SCHEMA_VERSION, IndexDb,
+    VaultFileRecord, compute_audit_entry_hash, expand_code_tokens_for_fts,
 };
 use memolatch_core::{
     EntryKind, EntryStatus, EvidenceRef, FileAnchor, Freshness, Lane, LineageEdge, LineageRelation,
@@ -239,7 +239,7 @@ fn vault_files_evidence_refs_and_memory_roundtrip() {
         .expect_err("not found");
     assert!(matches!(nf, MemolatchError::NotFound(_)));
 
-    // memory lossless round-trip + confirm/usefulness metrics
+    // memory lossless round-trip + confirm metrics
     let mut mem = sample_memory(
         "mem_01JTEST0001",
         Scope::Project,
@@ -269,21 +269,18 @@ fn vault_files_evidence_refs_and_memory_roundtrip() {
     let after2 = db.get_memory(&mem.id).expect("get").expect("exists");
     assert_eq!(after2.trust_tier, TrustTier::AgentConfirmed);
     assert_eq!(after2.kind, EntryKind::Lesson);
-
-    assert_eq!(db.increment_usefulness(&mem.id).expect("use 1"), 1);
-    assert_eq!(db.increment_usefulness(&mem.id).expect("use 2"), 2);
     assert_eq!(
-        db.get_memory_metrics(&mem.id).expect("metrics"),
-        Some((3, 2))
+        db.get_confirm_count(&mem.id).expect("confirm count"),
+        Some(3)
     );
 
-    // Updating the memory preserves usefulness_hits and keeps FTS5 consistent.
+    // Updating the memory preserves confirm_count and keeps FTS5 consistent.
     let mut updated = after2;
     updated.title = "Updated Cargo workspace lock lesson".to_string();
     db.upsert_memory(&updated).expect("re-upsert");
     assert_eq!(
-        db.get_memory_metrics(&mem.id).expect("metrics"),
-        Some((3, 2))
+        db.get_confirm_count(&mem.id).expect("confirm count"),
+        Some(3)
     );
 
     // SQLite FTS5 internal integrity check must pass.
@@ -1096,9 +1093,10 @@ fn concurrent_wal_readers_and_writer_without_busy_errors() {
 }
 
 #[test]
-fn fts5_stemming_tags_anchors_filters_and_usefulness_boost() {
+fn fts5_stemming_tags_anchors_filters_and_lane_ranking() {
     let dir = TempDir::new().expect("tempdir");
-    let mut db = IndexDb::open_read_write(&dir.path().join("index.sqlite")).expect("open");
+    let db_path = dir.path().join("index.sqlite");
+    let mut db = IndexDb::open_read_write(&db_path).expect("open");
 
     let mut m_stem = sample_memory(
         "mem_stem",
@@ -1116,34 +1114,32 @@ fn fts5_stemming_tags_anchors_filters_and_usefulness_boost() {
     }];
     m_stem.created_at = "2026-12-20T00:00:00Z".to_string();
 
-    let mut m_u1 = sample_memory(
-        "mem_u1",
+    let mut m_lane_c = sample_memory(
+        "mem_c1",
+        Scope::Project,
+        Lane::C,
+        "Retry backoff policy",
+        "Use exponential backoff for transient errors.",
+    );
+    m_lane_c.created_at = "2026-12-22T00:00:00Z".to_string();
+
+    let mut m_lane_b = sample_memory(
+        "mem_b1",
         Scope::Project,
         Lane::B,
         "Retry backoff policy",
         "Use exponential backoff for transient errors.",
     );
-    m_u1.created_at = "2026-12-22T00:00:00Z".to_string();
+    m_lane_b.created_at = "2026-12-22T00:00:00Z".to_string();
 
-    let mut m_u2 = sample_memory(
-        "mem_u2",
-        Scope::Project,
-        Lane::B,
-        "Retry backoff policy",
-        "Use exponential backoff for transient errors.",
-    );
-    m_u2.created_at = "2026-12-22T00:00:00Z".to_string();
-
-    db.upsert_memories_batch(&[m_stem, m_u1, m_u2])
+    db.upsert_memories_batch(&[m_stem, m_lane_c, m_lane_b])
         .expect("batch");
+    drop(db);
 
-    // Boost usefulness on mem_u2 so identical text ranks mem_u2 strictly above mem_u1.
-    for _ in 0..5 {
-        db.increment_usefulness("mem_u2").expect("inc usefulness");
-    }
+    let ro = IndexDb::open_read_only(&db_path).expect("open ro");
 
     // Porter stemming: "migration" matches "migrations".
-    let stem_hits = db
+    let stem_hits = ro
         .search_fts(&RecallQuery {
             query: "migration".to_string(),
             ..RecallQuery::default()
@@ -1152,8 +1148,8 @@ fn fts5_stemming_tags_anchors_filters_and_usefulness_boost() {
     assert_eq!(stem_hits.len(), 1);
     assert_eq!(stem_hits[0].entry.id, "mem_stem");
 
-    // Tags-only match.
-    let tag_hits = db
+    // Tags-only match (both exact compound and sub-token).
+    let tag_hits = ro
         .search_fts(&RecallQuery {
             query: "release-gate".to_string(),
             ..RecallQuery::default()
@@ -1162,30 +1158,33 @@ fn fts5_stemming_tags_anchors_filters_and_usefulness_boost() {
     assert_eq!(tag_hits.len(), 1);
     assert_eq!(tag_hits[0].entry.id, "mem_stem");
 
-    // Anchors-only match.
-    let anchor_hits = db
-        .search_fts(&RecallQuery {
-            query: "src/billing/stripe.rs".to_string(),
-            ..RecallQuery::default()
-        })
-        .expect("anchor query");
-    assert_eq!(anchor_hits.len(), 1);
-    assert_eq!(anchor_hits[0].entry.id, "mem_stem");
+    // Anchors-only match (full path, basename, and stem).
+    for q in ["src/billing/stripe.rs", "stripe.rs", "stripe"] {
+        let anchor_hits = ro
+            .search_fts(&RecallQuery {
+                query: q.to_string(),
+                ..RecallQuery::default()
+            })
+            .expect("anchor query");
+        assert_eq!(anchor_hits.len(), 1, "query '{q}' should match mem_stem");
+        assert_eq!(anchor_hits[0].entry.id, "mem_stem");
+    }
 
-    // Usefulness boost outranks equal-text sibling.
-    let boost_hits = db
+    // Lane B human rule strictly outranks equal-text Lane C advisory, with 0 writes on reads.
+    let rank_hits = ro
         .search_fts(&RecallQuery {
             query: "exponential backoff".to_string(),
-            lanes: vec![Lane::B],
+            lanes: vec![Lane::B, Lane::C],
             since: Some("2026-12-21T00:00:00Z".to_string()),
             until: Some("2026-12-23T00:00:00Z".to_string()),
             ..RecallQuery::default()
         })
-        .expect("boost query");
-    assert_eq!(boost_hits.len(), 2);
-    assert_eq!(boost_hits[0].entry.id, "mem_u2");
-    assert_eq!(boost_hits[1].entry.id, "mem_u1");
-    assert!(boost_hits[0].score > boost_hits[1].score);
+        .expect("rank query");
+    assert_eq!(rank_hits.len(), 2);
+    assert_eq!(rank_hits[0].entry.id, "mem_b1");
+    assert_eq!(rank_hits[1].entry.id, "mem_c1");
+    assert!(rank_hits[0].score > rank_hits[1].score);
+    assert_eq!(ro.connection().total_changes(), 0);
 }
 
 #[test]
@@ -1317,8 +1316,8 @@ fn session_confirmations_dedup_same_session_and_offset_expires_normalized() {
     assert!(!was_new1);
     assert!(!promoted1);
     assert_eq!(
-        db.get_memory_metrics(&adv.id).expect("metrics"),
-        Some((1, 0))
+        db.get_confirm_count(&adv.id).expect("confirm count"),
+        Some(1)
     );
 
     // Confirm from DISTINCT `sess-2` increments to 2 and promotes!
@@ -1558,4 +1557,270 @@ fn recall_limit_fts_token_len_and_lineage_depth_caps() {
     assert_eq!(descendants.len(), 64);
     assert!(descendants.contains(&"chain_064".to_string()));
     assert!(!descendants.contains(&"chain_065".to_string()));
+}
+
+#[test]
+fn fts5_code_token_expansion_clean_anchors_query_trimming_and_or_stopwords() {
+    // 1. Direct unit checks on deterministic `expand_code_tokens_for_fts`.
+    assert_eq!(
+        expand_code_tokens_for_fts("handleHook"),
+        "handleHook handle hook"
+    );
+    assert_eq!(
+        expand_code_tokens_for_fts("VaultMutation"),
+        "VaultMutation vault mutation"
+    );
+    assert_eq!(
+        expand_code_tokens_for_fts("HTTPSClient"),
+        "HTTPSClient https client"
+    );
+    assert_eq!(
+        expand_code_tokens_for_fts("SQLITE_BUSY"),
+        "SQLITE_BUSY sqlite busy"
+    );
+    assert_eq!(
+        expand_code_tokens_for_fts("cargo-deny"),
+        "cargo-deny cargo deny"
+    );
+    assert_eq!(
+        expand_code_tokens_for_fts("Vault::save"),
+        "Vault::save vault save"
+    );
+    let expanded_path = expand_code_tokens_for_fts("src/auth/jwt.ts");
+    assert!(expanded_path.starts_with("src/auth/jwt.ts "));
+    for tok in ["src", "auth", "jwt.ts", "jwt", "ts"] {
+        assert!(
+            expanded_path.split_whitespace().any(|w| w == tok),
+            "expected '{tok}' in '{expanded_path}'"
+        );
+    }
+
+    // 2. End-to-end FTS5 retrieval across compound tokens, sub-tokens, anchors, and query trimming.
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("code_tokens.sqlite");
+    let mut rw = IndexDb::open_read_write(&db_path).expect("open rw");
+
+    let mut m_jwt = sample_memory(
+        "mem_jwt",
+        Scope::Project,
+        Lane::A,
+        "Token verification pipeline",
+        "Verifies bearer signatures and refreshes expiring tokens.",
+    );
+    m_jwt.tags = vec!["cargo-deny".to_string()];
+    m_jwt.anchors = vec![FileAnchor {
+        kind: "file".to_string(),
+        path: "src/auth/jwt.ts".to_string(),
+        blake3: Some("ab".repeat(32)),
+        commit: Some("deadbeef".to_string()),
+    }];
+
+    let m_busy = sample_memory(
+        "mem_busy",
+        Scope::Project,
+        Lane::B,
+        "Avoid SQLITE_BUSY under parallel writes",
+        "Use VaultMutation inside BEGIN IMMEDIATE and Vault::save with --max-tokens budget.",
+    );
+
+    let m_hook = sample_memory(
+        "mem_hook",
+        Scope::Project,
+        Lane::B,
+        "Dispatch via handleHook and HTTPSClient",
+        "Normalized path lives at src/auth.rs without external daemons.",
+    );
+
+    let m_noise = sample_memory(
+        "mem_noise",
+        Scope::Global,
+        Lane::B,
+        "How this guide does formatting",
+        "What is the best way to write notes for this project from scratch?",
+    );
+
+    rw.upsert_memories_batch(&[m_jwt, m_busy, m_hook, m_noise])
+        .expect("batch upsert");
+    rw.connection()
+        .execute(
+            "INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')",
+            [],
+        )
+        .expect("fts5 integrity-check");
+    drop(rw);
+
+    let ro = IndexDb::open_read_only(&db_path).expect("open ro");
+
+    // Anchor path `src/auth/jwt.ts` matched by `jwt`, `jwt.ts`, and `src/auth/jwt.ts`.
+    for q in ["jwt", "jwt.ts", "src/auth/jwt.ts"] {
+        let hits = ro
+            .search_fts(&RecallQuery {
+                query: q.to_string(),
+                ..RecallQuery::default()
+            })
+            .expect("jwt search");
+        assert_eq!(hits.len(), 1, "query '{q}' should match mem_jwt");
+        assert_eq!(hits[0].entry.id, "mem_jwt");
+    }
+
+    // Raw anchor JSON keys and 64-char hashes MUST NOT spuriously match anchored entries!
+    for spurious in ["blake3", "file", "kind", "commit", &"ab".repeat(32)] {
+        let hits = ro
+            .search_fts(&RecallQuery {
+                query: spurious.to_string(),
+                ..RecallQuery::default()
+            })
+            .expect("spurious anchor key search");
+        assert!(
+            !hits.iter().any(|h| h.entry.id == "mem_jwt"),
+            "query '{spurious}' must NOT spuriously match anchored mem_jwt"
+        );
+    }
+
+    // Compound code-token sub-token searches: SQLITE_BUSY, VaultMutation, cargo-deny, Vault::save, handleHook, HTTPSClient.
+    for (q, expected_id) in [
+        ("busy", "mem_busy"),
+        ("SQLITE_BUSY", "mem_busy"),
+        ("mutation", "mem_busy"),
+        ("VaultMutation", "mem_busy"),
+        ("save", "mem_busy"),
+        ("Vault::save", "mem_busy"),
+        ("deny", "mem_jwt"),
+        ("cargo-deny", "mem_jwt"),
+        ("hook", "mem_hook"),
+        ("https", "mem_hook"),
+        ("client", "mem_hook"),
+        ("./src/auth.rs", "mem_hook"),
+        ("/src/auth.rs", "mem_hook"),
+        ("--max-tokens", "mem_busy"),
+        ("::Vault::save:", "mem_busy"),
+    ] {
+        let hits = ro
+            .search_fts(&RecallQuery {
+                query: q.to_string(),
+                ..RecallQuery::default()
+            })
+            .expect("code token search");
+        assert_eq!(
+            hits.first().map(|h| h.entry.id.as_str()),
+            Some(expected_id),
+            "query '{q}' expected top hit '{expected_id}', got {:?}",
+            hits.iter().map(|h| &h.entry.id).collect::<Vec<_>>()
+        );
+    }
+
+    // Natural-language query falling back to OR mode MUST skip trivial English stopwords
+    // so `mem_noise` (matching only `how`, `does`, `this`) is NOT returned!
+    let nl_hits = ro
+        .search_fts(&RecallQuery {
+            query: "how does jwt work in this repo".to_string(),
+            ..RecallQuery::default()
+        })
+        .expect("natural language search");
+    assert_eq!(nl_hits.len(), 1);
+    assert_eq!(nl_hits[0].entry.id, "mem_jwt");
+
+    // All-stopword multi-word query with no exact AND match returns empty in OR mode (no stopword noise).
+    let stopword_only = ro
+        .search_fts(&RecallQuery {
+            query: "why are that this on at by".to_string(),
+            ..RecallQuery::default()
+        })
+        .expect("stopword only search");
+    assert_eq!(stopword_only, Vec::new());
+}
+
+#[test]
+fn legacy_v1_index_sqlite_auto_upgrades_to_v2_schema_preserving_audit_and_evidence() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("legacy_v1.sqlite");
+
+    // Construct a legacy v1 database (with `usefulness_hits`, raw `anchors_json` in FTS5,
+    // `meta.schema_version = 1`, and NO `index_schema_version`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+             CREATE TABLE vault_files (
+                 rel_path TEXT PRIMARY KEY,
+                 blake3_hex TEXT NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 byte_len INTEGER NOT NULL,
+                 last_synced_ms INTEGER NOT NULL
+             );
+             INSERT INTO vault_files VALUES ('global/rules.md', 'aa', 1, 10, 1);
+             CREATE TABLE memories (
+                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT UNIQUE NOT NULL,
+                 title TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 tags_json TEXT NOT NULL,
+                 anchors_json TEXT NOT NULL,
+                 usefulness_hits INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE VIRTUAL TABLE memories_fts USING fts5(
+                 title, tags_json, body, anchors_json,
+                 content='memories', content_rowid='rowid',
+                 tokenize=\"porter unicode61 tokenchars '-_./:'\"
+             );
+             CREATE TABLE audit_ledger (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 timestamp_utc TEXT NOT NULL,
+                 event_type TEXT NOT NULL,
+                 harness TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 prev_hash TEXT NOT NULL,
+                 entry_hash TEXT NOT NULL,
+                 target_id TEXT NOT NULL DEFAULT '',
+                 orchestrator TEXT,
+                 session_id TEXT,
+                 payload_sha256 TEXT NOT NULL DEFAULT ''
+             );",
+        )
+        .expect("seed v1 schema");
+    }
+
+    // Read-only open detects the outdated index schema cleanly without mutating.
+    let ro_old = IndexDb::open_read_only(&db_path).expect("open ro v1");
+    assert!(!ro_old.is_index_schema_current());
+    assert_eq!(ro_old.index_schema_version().expect("v1 index ver"), 1);
+    drop(ro_old);
+
+    // Read-write open auto-recreates the v2 derived tables cleanly and passes FTS5 integrity check.
+    let mut rw = IndexDb::open_read_write(&db_path).expect("open rw upgrade");
+    assert!(rw.is_index_schema_current());
+    assert_eq!(rw.schema_version().expect("schema_version"), SCHEMA_VERSION);
+    assert_eq!(
+        rw.index_schema_version().expect("index_schema_version"),
+        INDEX_SCHEMA_VERSION
+    );
+    assert_eq!(
+        rw.list_vault_files().expect("vault_files reset"),
+        Vec::new()
+    );
+
+    let mem = sample_memory(
+        "mem_upgraded",
+        Scope::Project,
+        Lane::A,
+        "VaultMutation upgraded",
+        "Auto-upgraded index indexes SQLITE_BUSY sub-tokens.",
+    );
+    rw.upsert_memory(&mem).expect("upsert after upgrade");
+    let hits = rw
+        .search_fts(&RecallQuery {
+            query: "mutation".to_string(),
+            ..RecallQuery::default()
+        })
+        .expect("search upgraded");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, "mem_upgraded");
+
+    rw.connection()
+        .execute(
+            "INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')",
+            [],
+        )
+        .expect("fts5 integrity-check after v1->v2 upgrade");
 }

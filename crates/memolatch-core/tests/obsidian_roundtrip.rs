@@ -852,8 +852,8 @@ fn confirm_same_session_is_idempotent_and_different_session_promotes() {
 
     let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro");
     assert_eq!(
-        ro.get_memory_metrics(&adv.id).expect("metrics"),
-        Some((1, 0))
+        ro.get_confirm_count(&adv.id).expect("confirm count"),
+        Some(1)
     );
     drop(ro);
 
@@ -870,9 +870,9 @@ fn confirm_same_session_is_idempotent_and_different_session_promotes() {
 
     let ro2 = IndexDb::open_read_only(&vault.db_path()).expect("open ro2");
     assert_eq!(
-        ro2.get_memory_metrics(&adv.id)
-            .expect("metrics after promo"),
-        Some((2, 0))
+        ro2.get_confirm_count(&adv.id)
+            .expect("confirm count after promo"),
+        Some(2)
     );
     drop(ro2);
 
@@ -1348,4 +1348,509 @@ fn confirm_rejects_comma_and_control_session_ids_and_rebuild_rejects_tampered_au
         .rebuild()
         .expect_err("rebuild must reject tampered audit.jsonl at seq 1");
     assert!(matches!(err, MemolatchError::Config(_)));
+}
+
+#[test]
+fn recall_falls_back_to_or_after_worktree_staleness_filtering_and_skips_stopwords() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (main_repo, wt_feat) = create_repo_with_linked_worktree(tmp.path());
+    let vault = Vault::init(tmp.path().join("or_fallback_vault"), None).expect("init");
+
+    // 1. Lane A fact verified on `feat/v2` matching BOTH `jwt` AND `rotation`
+    //    (will become STALE in `main_repo` because `src/auth.rs` differs across worktrees).
+    let stale_in_main = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::A,
+            kind: EntryKind::Fact,
+            title: "JWT rotation handler in src/auth.rs".to_string(),
+            body: "Verified jwt rotation flow in src/auth.rs on feat/v2.".to_string(),
+            anchors: vec![FileAnchor {
+                kind: "file".to_string(),
+                path: "src/auth.rs".to_string(),
+                blake3: None,
+                commit: None,
+            }],
+            source_system: SourceSystem::Git,
+            role: Role::Tool,
+            repo_dir: Some(wt_feat.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save feat fact");
+
+    // 2. Fresh Lane B decision matching ONLY `jwt` (not `rotation`).
+    let fresh_jwt_rule = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "JWT signing key policy".to_string(),
+            body: "Always validate Ed25519 jwt signatures before accepting claims.".to_string(),
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save fresh jwt decision");
+
+    // 3. Unrelated noise entry matching only English stopwords (`how`, `does`, `this`, `for`).
+    vault
+        .save(SaveRequest {
+            scope: Scope::Global,
+            lane: Lane::B,
+            kind: EntryKind::Preference,
+            title: "How this checklist does reviews".to_string(),
+            body: "What is a good checklist for teams on this repo?".to_string(),
+            ..SaveRequest::default()
+        })
+        .expect("save stopword noise");
+
+    // Inside `feat/v2`, strict AND matches `stale_in_main` (which is FRESH there).
+    let feat_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "jwt rotation".to_string(),
+                include_stale: false,
+                ..RecallQuery::default()
+            },
+            Some(&wt_feat),
+        )
+        .expect("recall in feat/v2");
+    assert_eq!(feat_hits.len(), 1);
+    assert_eq!(feat_hits[0].entry.id, stale_in_main.id);
+    assert_eq!(feat_hits[0].effective_freshness, Freshness::Fresh);
+
+    // Inside `main_repo`, the only AND hit is filtered out by worktree staleness!
+    // Vault::recall MUST then run the OR fallback and return `fresh_jwt_rule`!
+    let main_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "jwt rotation".to_string(),
+                include_stale: false,
+                ..RecallQuery::default()
+            },
+            Some(&main_repo),
+        )
+        .expect("recall in main_repo");
+    assert_eq!(main_hits.len(), 1);
+    assert_eq!(main_hits[0].entry.id, fresh_jwt_rule.id);
+    assert_eq!(main_hits[0].effective_freshness, Freshness::Fresh);
+
+    // Natural-language query in OR mode MUST skip trivial stopwords and avoid returning the noise entry.
+    let nl_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "how does jwt rotation work for this".to_string(),
+                include_stale: false,
+                ..RecallQuery::default()
+            },
+            Some(&main_repo),
+        )
+        .expect("natural language recall");
+    assert_eq!(nl_hits.len(), 1);
+    assert_eq!(nl_hits[0].entry.id, fresh_jwt_rule.id);
+}
+
+#[test]
+fn context_per_section_quotas_prevent_starvation_under_200_global_rules_with_omitted_footer() {
+    use std::fmt::Write as _;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (main_repo, _) = create_repo_with_linked_worktree(tmp.path());
+    let vault = Vault::init(tmp.path().join("quota_vault"), None).expect("init");
+
+    // Seed 220 old Global Rules/Decisions directly into `global/decisions.md` and rebuild cleanly.
+    let mut bulk_md = String::from(
+        "---\nmemolatch_schema: 1\nscope: global\nfile_kind: decisions\nlane: B\nupdated_at: \"2026-01-01T00:00:00Z\"\ntags: [memolatch, global]\n---\n\n# Global Decisions\n",
+    );
+    for idx in 0..220usize {
+        let day = (idx / 24) + 1;
+        let hour = idx % 24;
+        let created = format!("2026-01-{day:02}T{hour:02}:00:00Z");
+        let _ = write!(
+            bulk_md,
+            "\n<!-- ml:entry id=\"mem_01JGLOBALRULE{idx:013}\" lane=\"B\" kind=\"decision\" status=\"active\" freshness=\"fresh\" trust=\"human_verified\" created=\"{created}\" harness=\"cli\" refs=\"\" anchors=\"\" source=\"cli\" -->\n\
+             ### Global engineering rule #{idx:03}\n\n\
+             Detailed historical global rule number {idx:03} describing coding standards and formatting constraints.\n\
+             <!-- /ml:entry -->\n"
+        );
+    }
+    fs::write(vault.root().join("global/decisions.md"), bulk_md.as_bytes())
+        .expect("write 220 global rules");
+    assert_eq!(vault.rebuild().expect("rebuild 220 global rules"), 220);
+
+    // Save newer Project Decisions, Lane A Facts, and Lane C Lessons.
+    let proj_dec = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "Use bundled SQLite FTS5 for zero-LLM recall".to_string(),
+            body: "No vector embeddings or background daemons.".to_string(),
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save project decision");
+
+    let proj_fact = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::A,
+            kind: EntryKind::Fact,
+            title: "Auth middleware verified in src/auth.rs".to_string(),
+            body: "verify_token checks non-empty tokens in main worktree.".to_string(),
+            anchors: vec![FileAnchor {
+                kind: "file".to_string(),
+                path: "src/auth.rs".to_string(),
+                blake3: None,
+                commit: None,
+            }],
+            source_system: SourceSystem::TestRunner,
+            role: Role::Tool,
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save lane A fact");
+
+    let proj_lesson = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::C,
+            kind: EntryKind::Lesson,
+            title: "Always set busy_timeout before WAL mode".to_string(),
+            body: "Prevents transient SQLITE_BUSY during concurrent hook bursts.".to_string(),
+            source_system: SourceSystem::User,
+            role: Role::User,
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save lane C lesson");
+
+    let budget = 1_000usize;
+    let ctx = vault
+        .context(Some(&main_repo), Some(budget))
+        .expect("context under 220 global rules");
+
+    assert!(
+        ctx.estimated_tokens <= budget,
+        "estimated_tokens {} exceeded budget {}",
+        ctx.estimated_tokens,
+        budget
+    );
+    // Global rules MUST stay ordered `created_at ASC` (oldest prefix first for prompt-cache stability).
+    assert_ne!(ctx.global_rules.len(), 0);
+    assert!(ctx.global_rules.len() < 220);
+    assert_eq!(ctx.global_rules[0].id, "mem_01JGLOBALRULE0000000000000");
+    for pair in ctx.global_rules.windows(2) {
+        assert!(pair[0].created_at <= pair[1].created_at);
+    }
+
+    // Newer Project Decisions, Lane A Facts, and Lane C Lessons MUST NOT be starved to 0!
+    assert!(
+        ctx.project_decisions.iter().any(|e| e.id == proj_dec.id),
+        "Project Decisions were starved by 220 Global Rules!"
+    );
+    assert!(
+        ctx.project_facts.iter().any(|e| e.id == proj_fact.id),
+        "Lane A Project Facts were starved by 220 Global Rules!"
+    );
+    assert!(
+        ctx.project_advisories
+            .iter()
+            .any(|e| e.id == proj_lesson.id),
+        "Lane C Project Lessons were starved by 220 Global Rules!"
+    );
+
+    // Compact truncation footer MUST report exact omitted count!
+    let total_active = 223usize;
+    let total_included = ctx.global_rules.len()
+        + ctx.global_lessons.len()
+        + ctx.project_decisions.len()
+        + ctx.project_facts.len()
+        + ctx.project_advisories.len();
+    let expected_omitted = total_active - total_included;
+    let expected_footer =
+        format!("(+{expected_omitted} omitted; run memolatch recall \"<query>\")");
+    assert!(
+        ctx.rendered_markdown.contains(&expected_footer),
+        "expected truncation footer '{expected_footer}' in:\n{}",
+        ctx.rendered_markdown
+    );
+
+    // Rebuild determinism: deleting SQLite + rebuild() yields bit-identical truncated context!
+    fs::remove_file(vault.db_path()).expect("remove sqlite");
+    vault.rebuild().expect("rebuild after delete");
+    let ctx_after = vault
+        .context(Some(&main_repo), Some(budget))
+        .expect("context after rebuild");
+    assert_eq!(ctx_after.content_blake3, ctx.content_blake3);
+    assert_eq!(ctx_after.rendered_markdown, ctx.rendered_markdown);
+}
+
+#[test]
+fn trailing_human_h2_heading_and_paragraph_survive_sync_and_subsequent_save() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (main_repo, _) = create_repo_with_linked_worktree(tmp.path());
+    let vault = Vault::init(tmp.path().join("trailing_vault"), None).expect("init");
+
+    let first = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "First project decision".to_string(),
+            body: "Original body text.".to_string(),
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save first");
+
+    let decisions_abs = vault
+        .root()
+        .join(first.source_file.as_deref().expect("source_file"));
+    let original = fs::read_to_string(&decisions_abs).expect("read decisions.md");
+
+    // Human appends a `##` heading + plain paragraph AFTER existing entries in Obsidian.
+    let with_trailing = format!(
+        "{original}\n## Human Scratchpad Notes\n\nKeep these release notes and links to [[INDEX]] intact.\n"
+    );
+    fs::write(&decisions_abs, with_trailing.as_bytes()).expect("write trailing human section");
+
+    // 1. sync_dirty_markdown() must NOT drop the trailing section.
+    assert_eq!(vault.sync_dirty_markdown().expect("sync trailing"), 1);
+    let after_sync = fs::read_to_string(&decisions_abs).expect("read after sync");
+    assert!(after_sync.contains("## Human Scratchpad Notes"));
+    assert!(after_sync.contains("Keep these release notes and links to [[INDEX]] intact."));
+
+    // 2. Subsequent vault.save() rewriting the same file MUST preserve the trailing section!
+    vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "Second project decision".to_string(),
+            body: "Added via CLI after human edited Obsidian.".to_string(),
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save second");
+
+    let after_save = fs::read_to_string(&decisions_abs).expect("read after save");
+    assert!(after_save.contains("### First project decision"));
+    assert!(after_save.contains("### Second project decision"));
+    assert!(after_save.contains("## Human Scratchpad Notes"));
+    assert!(after_save.contains("Keep these release notes and links to [[INDEX]] intact."));
+
+    // 3. Editing an existing entry in Obsidian (forcing canonical re-render in sync_dirty_markdown)
+    //    MUST ALSO preserve the trailing `##` heading + paragraph!
+    let edited = after_save.replace(
+        "Original body text.",
+        "Human typo fix inside structured entry.",
+    );
+    fs::write(&decisions_abs, edited.as_bytes()).expect("write edited entry + trailing");
+    assert_eq!(vault.sync_dirty_markdown().expect("sync after edit"), 1);
+    let after_rerender = fs::read_to_string(&decisions_abs).expect("read after rerender");
+    assert!(after_rerender.contains("Human typo fix inside structured entry."));
+    assert!(after_rerender.contains("## Human Scratchpad Notes"));
+    assert!(after_rerender.contains("Keep these release notes and links to [[INDEX]] intact."));
+}
+
+#[test]
+fn obsidian_typo_edit_in_facts_md_promoted_to_lane_b_still_detects_blake3_staleness() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (main_repo, _) = create_repo_with_linked_worktree(tmp.path());
+    let vault = Vault::init(tmp.path().join("facts_typo_vault"), None).expect("init");
+
+    // 1. Save a Lane A fact anchored to `src/auth.rs` (auto-hashed with BLAKE3).
+    let fact = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::A,
+            kind: EntryKind::Fact,
+            title: "verify_token checks non-empty auth token".to_string(),
+            body: "Grounded in src/auth.rs with a minor typo: toekn.".to_string(),
+            anchors: vec![FileAnchor {
+                kind: "file".to_string(),
+                path: "src/auth.rs".to_string(),
+                blake3: None,
+                commit: None,
+            }],
+            source_system: SourceSystem::TestRunner,
+            role: Role::Tool,
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save lane A fact");
+    assert!(
+        fact.anchors[0]
+            .blake3
+            .as_deref()
+            .is_some_and(|h| !h.is_empty())
+    );
+
+    // 2. Human fixes the typo in `projects/<slug>/facts.md` inside Obsidian.
+    let facts_abs = vault
+        .root()
+        .join(fact.source_file.as_deref().expect("source_file"));
+    let raw_facts = fs::read_to_string(&facts_abs).expect("read facts.md");
+    let fixed_typo = raw_facts.replace("minor typo: toekn.", "fixed wording: token.");
+    fs::write(&facts_abs, fixed_typo.as_bytes()).expect("write typo fix");
+
+    // Syncing promotes the edited entry to Lane::B while preserving its BLAKE3 file anchor.
+    assert_eq!(vault.sync_dirty_markdown().expect("sync typo edit"), 1);
+    let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro");
+    let promoted = ro.get_memory(&fact.id).expect("get").expect("exists");
+    assert_eq!(promoted.lane, Lane::B);
+    assert_eq!(promoted.trust_tier, TrustTier::HumanVerified);
+    assert_eq!(promoted.source_system, SourceSystem::Obsidian);
+    assert_eq!(promoted.anchors, fact.anchors);
+    drop(ro);
+
+    // 3. Before `src/auth.rs` changes, recall sees FRESH.
+    let fresh_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "verify_token".to_string(),
+                ..RecallQuery::default()
+            },
+            Some(&main_repo),
+        )
+        .expect("recall before drift");
+    assert_eq!(fresh_hits.len(), 1);
+    assert_eq!(fresh_hits[0].entry.id, fact.id);
+    assert_eq!(fresh_hits[0].effective_freshness, Freshness::Fresh);
+
+    // 4. Modify `src/auth.rs` on disk -> BLAKE3 hash drifts!
+    fs::write(
+        main_repo.join("src/auth.rs"),
+        "pub fn verify_token(tok: &str) -> bool { tok.len() >= 32 }\n",
+    )
+    .expect("modify src/auth.rs");
+
+    // Default recall (`include_stale: false`) MUST exclude the drifted entry.
+    let hidden_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "verify_token".to_string(),
+                include_stale: false,
+                ..RecallQuery::default()
+            },
+            Some(&main_repo),
+        )
+        .expect("recall default after drift");
+    assert_eq!(hidden_hits, Vec::new());
+
+    // Recall with `include_stale: true` MUST detect BLAKE3 file staleness even though lane == B!
+    let stale_hits = vault
+        .recall(
+            &RecallQuery {
+                query: "verify_token".to_string(),
+                include_stale: true,
+                ..RecallQuery::default()
+            },
+            Some(&main_repo),
+        )
+        .expect("recall stale after drift");
+    assert_eq!(stale_hits.len(), 1);
+    assert_eq!(stale_hits[0].entry.id, fact.id);
+    assert_eq!(stale_hits[0].entry.lane, Lane::B);
+    assert_eq!(stale_hits[0].effective_freshness, Freshness::Stale);
+    let note = stale_hits[0]
+        .freshness_note
+        .as_deref()
+        .expect("stale worktree note");
+    assert!(note.contains("STALE in this worktree"));
+    assert!(note.contains("src/auth.rs"));
+
+    // Context rendering also flags the drifted anchored entry as STALE!
+    let ctx = vault
+        .context(Some(&main_repo), Some(1_500))
+        .expect("context after drift");
+    assert!(ctx.rendered_markdown.contains("STALE in this worktree"));
+}
+
+#[test]
+fn vault_auto_rebuilds_cleanly_from_legacy_v1_index_sqlite_on_recall() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (main_repo, _) = create_repo_with_linked_worktree(tmp.path());
+    fs::create_dir_all(main_repo.join("src/auth")).expect("mkdir src/auth");
+    fs::write(
+        main_repo.join("src/auth/jwt.ts"),
+        "export function verifyJwt() { return true; }\n",
+    )
+    .expect("write jwt.ts");
+
+    let vault = Vault::init(tmp.path().join("legacy_upgrade_vault"), None).expect("init");
+    let saved = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::A,
+            kind: EntryKind::Fact,
+            title: "JWT verifier lives in auth module".to_string(),
+            body: "Uses Ed25519 keys without external network calls.".to_string(),
+            anchors: vec![FileAnchor {
+                kind: "file".to_string(),
+                path: "src/auth/jwt.ts".to_string(),
+                blake3: None,
+                commit: None,
+            }],
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save jwt fact");
+
+    // Simulate an older v1 `.latch/index.sqlite` left behind from before Phase A.
+    for suffix in ["", "-wal", "-shm"] {
+        let p = tmp
+            .path()
+            .join(format!("legacy_upgrade_vault/.latch/index.sqlite{suffix}"));
+        if p.exists() {
+            fs::remove_file(&p).expect("remove sqlite file");
+        }
+    }
+    {
+        let conn = rusqlite::Connection::open(vault.db_path()).expect("open legacy sqlite");
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+             CREATE TABLE vault_files (
+                 rel_path TEXT PRIMARY KEY,
+                 blake3_hex TEXT NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 byte_len INTEGER NOT NULL,
+                 last_synced_ms INTEGER NOT NULL
+             );
+             CREATE TABLE memories (
+                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT UNIQUE NOT NULL,
+                 title TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 tags_json TEXT NOT NULL,
+                 anchors_json TEXT NOT NULL,
+                 usefulness_hits INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE VIRTUAL TABLE memories_fts USING fts5(
+                 title, tags_json, body, anchors_json,
+                 content='memories', content_rowid='rowid',
+                 tokenize=\"porter unicode61 tokenchars '-_./:'\"
+             );",
+        )
+        .expect("seed legacy v1 index");
+    }
+
+    // Calling recall() on the vault MUST auto-upgrade `.latch/index.sqlite` and rebuild from Markdown!
+    let hits = vault
+        .recall(
+            &RecallQuery {
+                query: "jwt.ts".to_string(),
+                ..RecallQuery::default()
+            },
+            Some(&main_repo),
+        )
+        .expect("recall triggers auto-upgrade rebuild");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.id, saved.id);
+
+    let (audit_count, chain_valid, wal_ok) = vault.verify_wal_and_audit().expect("verify audit");
+    assert!(audit_count >= 2);
+    assert!(chain_valid);
+    assert!(wal_ok);
 }

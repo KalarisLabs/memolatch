@@ -1055,7 +1055,7 @@ impl HarnessId {
         }
     }
 
-    /// Integration tier (`1` = native hooks + skill/policy, `2` = universal skill + rules).
+    /// Integration tier (`1` = native lifecycle hooks, `2` = universal skill + rules/policy).
     pub const fn tier(self) -> u8 {
         match self {
             Self::ClaudeCode
@@ -1063,13 +1063,13 @@ impl HarnessId {
             | Self::Antigravity
             | Self::GrokBuild
             | Self::Cursor
-            | Self::OpenCode
             | Self::CopilotCli
             | Self::Devin
             | Self::QwenCode
-            | Self::FactoryDroid
-            | Self::Kalki => 1,
-            Self::Windsurf
+            | Self::FactoryDroid => 1,
+            Self::OpenCode
+            | Self::Kalki
+            | Self::Windsurf
             | Self::DeepSeekHarness
             | Self::OhMyPi
             | Self::Cline
@@ -1214,10 +1214,16 @@ pub struct HookInput {
     #[serde(alias = "toolUseId", alias = "tool_call_id", alias = "toolCallId")]
     pub tool_use_id: Option<String>,
     /// Tool invocation input JSON payload.
-    #[serde(alias = "toolInput")]
+    #[serde(alias = "toolInput", alias = "toolArgs", alias = "tool_args")]
     pub tool_input: Option<serde_json::Value>,
     /// Tool invocation output/response JSON payload.
-    #[serde(alias = "toolResponse", alias = "tool_output", alias = "toolOutput")]
+    #[serde(
+        alias = "toolResponse",
+        alias = "tool_output",
+        alias = "toolOutput",
+        alias = "toolResult",
+        alias = "tool_result"
+    )]
     pub tool_response: Option<serde_json::Value>,
     /// User prompt text (on `PrePrompt` / `UserPromptSubmit` hooks).
     #[serde(alias = "user_prompt", alias = "userPrompt")]
@@ -1242,7 +1248,7 @@ pub struct HookInput {
 /// Deterministic structured result produced by `memolatch hook` before harness-specific formatting.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HookOutput {
-    /// `true` when suppressed by double-fire guard (`GROK_HOOK_EVENT`) or dedup ring.
+    /// `true` when suppressed by double-fire guard (`GROK_HOOK_EVENT` / `CURSOR_VERSION`) or dedup ring.
     #[serde(default)]
     pub suppressed: bool,
     /// Optional L0/L1 context or targeted recall block to inject into the agent prompt.

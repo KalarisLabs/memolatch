@@ -29,10 +29,11 @@ The central architectural split is strict:
 memolatch/
 ├── crates/
 │   ├── memolatch-core/       # Core library: vault, SQLite, sanitizer, git, hooks, harnesses
+│   │   └── assets/SKILL.md   # Synced copy of skills/memolatch/SKILL.md for cargo package
 │   └── memolatch-cli/        # Thin synchronous clap CLI binary (16 subcommands)
 ├── skills/memolatch/
-│   └── SKILL.md              # Canonical 65-line Agent Skill embedded via include_str!
-├── scripts/invariants.sh     # Enforces banned crates, #![forbid(unsafe_code)], SKILL.md budget
+│   └── SKILL.md              # Canonical 67-line Agent Skill (synced to assets/SKILL.md)
+├── scripts/invariants.sh     # Enforces banned crates, #![forbid(unsafe_code)], SKILL.md budget + sync
 ├── deny.toml                 # cargo-deny advisories, licenses, crate bans, and sources
 ├── install.sh / install.ps1  # SHA-256 verified POSIX and PowerShell release installers
 ├── npm/ pypi/ .claude-plugin/# Downstream packaging manifests
@@ -43,8 +44,8 @@ memolatch/
 
 ### `crates/memolatch-core/src/`
 
-- **`lib.rs`**: Public API facade, `#![forbid(unsafe_code)]`, `SCHEMA_VERSION`
-  (`1`), and embedded `SKILL_MD` constant (`include_str!`).
+- **`lib.rs`**: Public API facade, `#![forbid(unsafe_code)]`, `SCHEMA_VERSION`,
+  and embedded `SKILL_MD` constant (`include_str!("../assets/SKILL.md")`).
 - **`types.rs`**: Core domain structs and enums: `MemoryEntry`, `EvidenceRef`,
   `Lane` (`A`/`B`/`C`), `EntryKind`, `Scope`, `TrustTier`, `EntryStatus`,
   `Freshness`, `LineageRelation`, `FileAnchor`, `ProjectIdentity`, `VaultConfig`,
@@ -71,10 +72,13 @@ memolatch/
 - **`markdown.rs`**: Hand-rolled zero-copy YAML frontmatter parser (capped at
   64 KiB, replacing deprecated `serde_yaml`), code-fence-aware `[[wikilink]]`
   extractor, structured `<!-- ml:entry ... -->` plus freehand `### Heading`
-  parser, canonical LF serializer, and fast token estimator.
+  parser that preserves trailing human-authored `##` headings and paragraphs on
+  re-render, canonical LF serializer, and fast token estimator.
 - **`db.rs`**: Bundled SQLite (`rusqlite`) wrapper managing `meta`,
   `vault_files`, `evidence_refs`, `memories`, external-content FTS5
-  `memories_fts` (`porter unicode61 tokenchars '-_./:'`), `lineage_edges`,
+  `memories_fts` (`porter unicode61 tokenchars '-_./:'` paired with
+  deterministic code-token expansion across `camelCase`/`PascalCase`/acronym and
+  `[-_./:]` boundaries plus clean extracted `anchors_text`), `lineage_edges`,
   `audit_ledger`, `harness_state`, `hook_dedup` (256-row ring), and
   `entry_confirmations`. Enforces strict RO (`SQLITE_OPEN_READ_ONLY`,
   `PRAGMA query_only = ON`) vs RW (`PRAGMA busy_timeout = 15000` before
@@ -82,29 +86,36 @@ memolatch/
 - **`vault.rs`**: High-level vault coordinator owning `.latch/write.lock`
   (process-local mutex paired with OS `File::lock()`), stat-first bidirectional
   Obsidian edit sync (`sync_dirty_markdown`), 3-lane epistemic gates,
-  worktree-scoped read-time freshness overlay, prompt-cache-safe `context`
-  assembly, `inbox/` evidence recording, `invalidate` cascade, and `rebuild`.
-- **`harness.rs`**: Cross-OS (`OsEnv`) detection and wiring for 22 named coding
-  agents and multi-agent orchestrators, real-copy universal skill fan-out
-  (avoiding Windows admin symlinks), delimited `<!-- memolatch:start/end -->`
-  global rules injection, Kalki deny-first `policy.toml` wiring, native hook
-  config patching (`NestedInHooksKey`, `AntigravityNamed`, `FlatWithVersion`),
-  `< 3 ms` `auto_adopt_new_harnesses`, coexistence checks, and
+  worktree-scoped read-time freshness overlay (including BLAKE3 anchor checks on
+  human-edited `facts.md` entries), prompt-cache-safe `context` assembly with
+  per-section token quotas and spillover, post-staleness stopword-filtered
+  AND-to-OR recall fallback, `inbox/` evidence recording, `invalidate` cascade,
+  and `rebuild`.
+- **`harness.rs`**: Cross-OS (`OsEnv`) detection, read-only `preview_wiring`
+  (`DryRunPlan` for `--dry-run`), and wiring for 22 named coding agents and
+  multi-agent orchestrators, real-copy universal skill fan-out (avoiding Windows
+  admin symlinks), delimited `<!-- memolatch:start/end -->` global rules
+  injection (including Roo Code `~/.roo/rules/memolatch.md`), Kalki deny-first
+  `policy.toml` wiring, native hook config patching (`NestedInHooksKey`,
+  `AntigravityNamed`, `FlatWithVersion`, and Copilot CLI
+  `~/.copilot/hooks/memolatch.json`), `< 3 ms` `auto_adopt_new_harnesses`,
+  `PATH` visibility and built-in memory coexistence checks, and
   `ManagedManifest`-tracked `uninstall_managed`.
 - **`hooks.rs`**: Native lifecycle hook dispatcher (`MAX_HOOK_STDIN_BYTES =
   4 MiB`), dual-case (`snake_case` + `camelCase`) payload normalizer,
-  `GROK_HOOK_EVENT` double-fire guard, SQLite dedup ring, prompt-cache-safe
-  context routing (including Grok deferred delivery on `PostTool` and
-  Antigravity `PreInvocation`), sanitized `inbox/` receipt capture, and
-  harness-specific stdout JSON envelope rendering.
+  `GROK_HOOK_EVENT` and `CURSOR_VERSION` double-fire guards, SQLite dedup ring,
+  prompt-cache-safe context routing (including Grok deferred delivery on
+  `PostTool` and Antigravity `PreInvocation`), sanitized `inbox/` receipt
+  capture, and harness-specific stdout JSON envelope rendering.
 
 ### `crates/memolatch-cli/src/main.rs`
 
 Thin synchronous CLI frontend exposing 16 subcommands (`init`, `connect`,
 `context`, `recall`, `save`, `confirm`, `supersede`, `read-ref`, `invalidate`,
-`status`, `rebuild`, `doctor`, `open`, `uninstall`, `info`, `hook`). Everyday
-commands (`connect`, `context`, `recall`, `save`, `status`, `open`) lazily
-bootstrap `~/.memolatch/` via `open_or_bootstrap_vault` on first run.
+`status`, `rebuild`, `doctor`, `open`, `uninstall`, `info`, `hook`), including
+zero-write `--dry-run` previews on `init` and `connect`. Everyday commands
+(`connect`, `context`, `recall`, `save`, `status`, `open`) lazily bootstrap
+`~/.memolatch/` via `open_or_bootstrap_vault` on first run.
 
 ## Key Data Flows
 
@@ -129,25 +140,29 @@ bootstrap `~/.memolatch/` via `open_or_bootstrap_vault` on first run.
    BLAKE3, and re-index that file.
 2. Reads open a strict read-only SQLite handle (`IndexDb::open_read_only`).
 3. `context` collects active global and project entries in append-only prefix
-   order (`created_at ASC, id ASC`) capped at `max_context_tokens` (default
-   `1,500`) so LLM prompt prefix caches remain warm across turns and identical
-   across rebuilds.
-4. `recall` queries `memories_fts` with safely quoted code tokens, scores hits
-   by BM25 multiplied by lane/freshness, status, active-project scope, and
-   capped usefulness weights, then applies a read-time worktree freshness
-   overlay without mutating SQLite.
+   order (`created_at ASC, id ASC`) using deterministic per-section token quotas
+   with unused-budget spillover capped at `max_context_tokens` (default `1,500`),
+   appending a compact `(+N omitted; run memolatch recall "<query>")` footer if
+   truncated so LLM prompt prefix caches remain warm and balanced across
+   sections.
+4. `recall` queries `memories_fts` with code-token-expanded entries, clean
+   anchor paths/symbols, and trimmed query prefixes, scores hits by BM25
+   multiplied by lane/freshness, status, and active-project scope weights,
+   applies a read-time worktree freshness overlay without mutating SQLite, and
+   falls back to stopword-filtered OR matching if the filtered AND set is empty.
 
 ### Hook Flow (`memolatch hook <event> --harness <id>`)
 
-1. `< 1 ms` fast-path checks `GROK_HOOK_EVENT` to prevent Claude/Cursor configs
-   from double-firing inside Grok Build.
+1. `< 1 ms` fast-path checks `GROK_HOOK_EVENT` and `CURSOR_VERSION` to prevent
+   `~/.claude/settings.json` hooks from double-firing inside Grok Build or
+   Cursor's Third-Party Imports.
 2. Parses bounded stdin JSON (`<= 4 MiB`), resolves `cwd` / `session_id` /
    `orchestrator`, and checks `hook_dedup`.
 3. Routes by event: `SessionStart` emits the L0/L1 brief and runs `< 3 ms`
-   `auto_adopt`; `PrePrompt` / `PreInvocation` delivers context for Antigravity
-   and no-ops elsewhere to preserve prompt caching; `PostTool` and `Stop` write
-   sanitized receipts to `inbox/YYYY-MM/<ref_id>.json` (and deliver deferred
-   Grok context); `PreCompact` re-arms session context.
+   `auto_adopt`; Antigravity `PreInvocation` delivers session context once while
+   other Tier-1 harnesses omit per-prompt hook wiring to avoid wasted spawns;
+   `PostTool` and `Stop` write sanitized receipts to `inbox/YYYY-MM/<ref_id>.json`
+   (and deliver deferred Grok context); `PreCompact` re-arms session context.
 4. `render_hook_stdout` emits the exact JSON envelope expected by the target
    harness.
 

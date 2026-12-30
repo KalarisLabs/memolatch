@@ -9,7 +9,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 authors.workspace = true
-description = "Core deterministic memory engine, sanitizer, SQLite FTS5 index, and harness connectors for MemoLatch."
+description = "Core engine for MemoLatch: self-learning, local-first, zero-LLM Obsidian-style memory vault that turns coding-agent experience into verified rules."
 
 [lints]
 workspace = true

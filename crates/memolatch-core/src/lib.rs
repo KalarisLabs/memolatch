@@ -14,10 +14,11 @@ pub mod time;
 pub mod types;
 pub mod vault;
 
-/// Canonical universal Agent Skill (`skills/memolatch/SKILL.md`), embedded into
-/// the binary so `memolatch init` and `memolatch connect` require no external
-/// assets or network access.
-pub const SKILL_MD: &str = include_str!("../../../skills/memolatch/SKILL.md");
+/// Canonical universal Agent Skill (`skills/memolatch/SKILL.md`, synced into
+/// `crates/memolatch-core/assets/SKILL.md`), embedded into the binary so
+/// `memolatch init` and `memolatch connect` require no external assets or
+/// network access.
+pub const SKILL_MD: &str = include_str!("../assets/SKILL.md");
 
 /// Current on-disk vault & SQLite schema version.
 pub const SCHEMA_VERSION: u32 = 1;

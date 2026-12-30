@@ -18,7 +18,7 @@ use memolatch_core::types::{
 };
 use memolatch_core::vault::{self, SaveRequest, Vault};
 
-/// One local, zero-LLM, Obsidian-style memory vault shared by every coding agent.
+/// Self-learning, local-first memory for coding agents (zero-LLM Obsidian-style vault).
 #[derive(Debug, Parser)]
 #[command(name = "memolatch", version, about)]
 struct Cli {
@@ -72,6 +72,10 @@ struct InitArgs {
     #[arg(long)]
     no_connect: bool,
 
+    /// Preview planned vault, skill copies, and harness config patches without writing any files.
+    #[arg(long)]
+    dry_run: bool,
+
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
@@ -86,6 +90,10 @@ struct ConnectArgs {
     /// Explicit harness config directory override (for multi-account T3 Code / Codex profiles).
     #[arg(long, value_name = "PATH")]
     config_dir: Option<PathBuf>,
+
+    /// Preview planned skill copies and harness config patches without writing any files.
+    #[arg(long)]
+    dry_run: bool,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
@@ -481,11 +489,60 @@ macro_rules! print_json {
     }};
 }
 
+fn print_dry_run_plan(plan: &harness::DryRunPlan, no_connect: bool) {
+    println!("MemoLatch dry run (no files modified)");
+    println!(
+        "Vault: {} ({})",
+        plan.vault_root,
+        if plan.vault_would_create {
+            "would create"
+        } else {
+            "already initialized"
+        }
+    );
+    if no_connect {
+        println!("Harnesses: auto-connect skipped (--no-connect)");
+    } else if plan.planned_harnesses.is_empty() {
+        println!("Harnesses: none detected (universal skill only)");
+    } else {
+        let names: Vec<&str> = plan.planned_harnesses.iter().map(|h| h.as_str()).collect();
+        println!("Harnesses ({}): {}", names.len(), names.join(", "));
+    }
+    println!("Skill copies ({}):", plan.skill_targets.len());
+    for path in &plan.skill_targets {
+        println!("  - {path}");
+    }
+    println!("Config files to patch ({}):", plan.planned_files.len());
+    if plan.planned_files.is_empty() {
+        println!("  (none)");
+    } else {
+        for path in &plan.planned_files {
+            println!("  - {path}");
+        }
+    }
+}
+
 fn cmd_init(vault_override: Option<&Path>, args: &InitArgs) -> Result<ExitCode> {
     let root = vault::resolve_vault_root(vault_override)?;
-    let vault = Vault::init(root, None)?;
     let env = OsEnv::from_host()?;
     let bin = current_binary_path();
+
+    if args.dry_run {
+        let requested: &[HarnessId] = if args.no_connect {
+            &[HarnessId::Generic]
+        } else {
+            &[]
+        };
+        let plan = harness::preview_wiring(&env, &root, requested, &bin)?;
+        if args.json {
+            print_json!(&plan)?;
+        } else {
+            print_dry_run_plan(&plan, args.no_connect);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let vault = Vault::init(root, None)?;
 
     let report = if args.no_connect {
         harness::connect_harnesses(&env, vault.root(), &bin, &[HarnessId::Generic])?
@@ -543,7 +600,6 @@ fn cmd_connect(vault_override: Option<&Path>, args: ConnectArgs) -> Result<ExitC
     }
 
     let root = vault::resolve_vault_root(vault_override)?;
-    let vault = open_or_bootstrap_vault(root)?;
     let mut env = OsEnv::from_host()?;
     let bin = current_binary_path();
 
@@ -551,6 +607,17 @@ fn cmd_connect(vault_override: Option<&Path>, args: ConnectArgs) -> Result<ExitC
         apply_config_dir_override(&mut env, &targets, &config_dir);
     }
 
+    if args.dry_run {
+        let plan = harness::preview_wiring(&env, &root, &targets, &bin)?;
+        if args.json {
+            print_json!(&plan)?;
+        } else {
+            print_dry_run_plan(&plan, false);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let vault = open_or_bootstrap_vault(root)?;
     let report = harness::connect_harnesses(&env, vault.root(), &bin, &targets)?;
 
     if args.json {
