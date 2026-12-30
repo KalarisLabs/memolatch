@@ -120,13 +120,16 @@ pub struct OsEnv {
     /// Active `CURSOR_VERSION` value (used by Cursor + Claude Code anti-double-fire guard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_version: Option<String>,
+    /// Active `TERM_PROGRAM` value (distinguishes standalone CLI sessions in integrated terminals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_program: Option<String>,
     /// Active `CLAUDE_PROJECT_DIR` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_project_dir: Option<PathBuf>,
     /// Active `PATH` environment variable (used by doctor `env.path_visibility` check).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_env: Option<String>,
-    /// Resolved path to the running `memolatch` binary (used by doctor `env.path_visibility`).
+    /// Resolved path to the running `memolatch` binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<PathBuf>,
     /// `true` when running inside a container (Docker / Podman / OpenHands sandbox).
@@ -168,6 +171,7 @@ impl OsEnv {
             claude_agent_teams: env_non_empty("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"),
             grok_hook_event: env_non_empty("GROK_HOOK_EVENT"),
             cursor_version: env_non_empty("CURSOR_VERSION"),
+            term_program: env_non_empty("TERM_PROGRAM"),
             claude_project_dir: env_path("CLAUDE_PROJECT_DIR"),
             path_env: env_non_empty("PATH"),
             binary_path: std::env::current_exe().ok(),
@@ -198,6 +202,7 @@ impl OsEnv {
             claude_agent_teams: None,
             grok_hook_event: None,
             cursor_version: None,
+            term_program: None,
             claude_project_dir: None,
             path_env: None,
             binary_path: None,
@@ -2837,18 +2842,17 @@ fn cleanup_legacy_copilot_hooks(
         return Ok(());
     };
 
-    let mut changed = false;
+    let mut removed_any = false;
     if let Some(hooks_val) = root_obj.get_mut("hooks")
         && let Some(hooks_map) = hooks_val.as_object_mut()
     {
-        changed |= strip_memolatch_from_hooks_map(hooks_map);
-        if hooks_map.is_empty() {
+        removed_any = strip_memolatch_from_hooks_map(hooks_map);
+        if removed_any && hooks_map.is_empty() {
             root_obj.remove("hooks");
-            changed = true;
         }
     }
 
-    if !changed {
+    if !removed_any {
         return Ok(());
     }
 
@@ -4070,39 +4074,6 @@ fn check_path_visibility(env: &OsEnv) -> DoctorCheck {
         }
     }
 
-    if let Some(bin_dir) = env.binary_path.as_deref().and_then(Path::parent)
-        && path_dirs
-            .iter()
-            .any(|entry| paths_match_os(entry, bin_dir, is_windows))
-    {
-        return DoctorCheck {
-            id: "env.path_visibility".to_owned(),
-            name: "PATH Binary Visibility".to_owned(),
-            status: DoctorStatus::Pass,
-            message: format!(
-                "Binary directory '{}' is reachable via PATH.",
-                bin_dir.display()
-            ),
-            remediation: None,
-        };
-    }
-
-    if path_dirs
-        .iter()
-        .any(|entry| paths_match_os(entry, &default_bin_dir, is_windows))
-    {
-        return DoctorCheck {
-            id: "env.path_visibility".to_owned(),
-            name: "PATH Binary Visibility".to_owned(),
-            status: DoctorStatus::Pass,
-            message: format!(
-                "Standard install directory '{}' is reachable via PATH.",
-                default_bin_dir.display()
-            ),
-            remediation: None,
-        };
-    }
-
     let remediation = if is_windows {
         "Add %LOCALAPPDATA%\\memolatch\\bin to your User PATH (e.g., setx PATH \"%PATH%;%LOCALAPPDATA%\\memolatch\\bin\") and restart your terminal, or invoke %LOCALAPPDATA%\\memolatch\\bin\\memolatch.exe directly.".to_owned()
     } else {
@@ -4114,7 +4085,7 @@ fn check_path_visibility(env: &OsEnv) -> DoctorCheck {
         name: "PATH Binary Visibility".to_owned(),
         status: DoctorStatus::Warn,
         message: format!(
-            "`{bin_name}` (and '{}') is not currently on PATH; non-interactive agent subshells may fail to resolve bare `memolatch`.",
+            "`{bin_name}` was not found in any PATH directory (default install dir '{}'); non-interactive agent subshells may fail to resolve bare `memolatch`.",
             default_bin_dir.display()
         ),
         remediation: Some(remediation),
@@ -4351,30 +4322,6 @@ fn split_path_entries(raw: &str, is_windows: bool, home: &Path) -> Vec<PathBuf> 
         out.push(expanded);
     }
     out
-}
-
-fn paths_match_os(a: &Path, b: &Path, is_windows: bool) -> bool {
-    normalize_path_for_compare(a, is_windows) == normalize_path_for_compare(b, is_windows)
-}
-
-fn normalize_path_for_compare(path: &Path, is_windows: bool) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut s = resolved.to_string_lossy().into_owned();
-    if is_windows {
-        s = s.replace('\\', "/");
-        if s.starts_with("//?/") {
-            s.drain(..4);
-        }
-        while s.len() > 3 && s.ends_with('/') {
-            s.pop();
-        }
-        s.to_ascii_lowercase()
-    } else {
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        s
-    }
 }
 
 fn env_non_empty(key: &str) -> Option<String> {

@@ -1854,3 +1854,171 @@ fn vault_auto_rebuilds_cleanly_from_legacy_v1_index_sqlite_on_recall() {
     assert!(chain_valid);
     assert!(wal_ok);
 }
+
+#[test]
+fn v1_upgrade_opened_by_record_evidence_first_preserves_lane_a_and_lane_c_and_returns_file_count() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (main_repo, _) = create_repo_with_linked_worktree(tmp.path());
+    let vault = Vault::init(tmp.path().join("v1_evidence_first_vault"), None).expect("init");
+
+    // Save Lane A (ToolGrounded), Lane C (AgentAdvisory), and Lane B entries.
+    let fact_a = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::A,
+            kind: EntryKind::Fact,
+            title: "Lane A fact must keep ToolGrounded".to_string(),
+            body: "Verified in src/auth.rs via cargo test.".to_string(),
+            anchors: vec![FileAnchor {
+                kind: "file".to_string(),
+                path: "src/auth.rs".to_string(),
+                blake3: None,
+                commit: None,
+            }],
+            source_system: SourceSystem::TestRunner,
+            role: Role::Tool,
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save lane A fact");
+
+    let adv_c = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::C,
+            kind: EntryKind::Advisory,
+            title: "Lane C advisory must keep AgentAdvisory".to_string(),
+            body: "Single-session observation should never silently become Lane B.".to_string(),
+            source_system: SourceSystem::Cli,
+            role: Role::Assistant,
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save lane C advisory");
+
+    let dec_b = vault
+        .save(SaveRequest {
+            scope: Scope::Project,
+            lane: Lane::B,
+            kind: EntryKind::Decision,
+            title: "Lane B decision for tiny context test".to_string(),
+            body: "Durable decision used alongside tiny-budget check.".to_string(),
+            repo_dir: Some(main_repo.clone()),
+            ..SaveRequest::default()
+        })
+        .expect("save lane B decision");
+
+    // Downgrade `.latch/index.sqlite` in-place to legacy v1 schema while preserving its
+    // real `audit_ledger` rows (matching a real pre-Phase-A vault on disk).
+    {
+        let conn = rusqlite::Connection::open(vault.db_path()).expect("open sqlite for downgrade");
+        conn.execute_batch(
+            "DELETE FROM meta WHERE key IN ('index_schema_version', 'needs_full_rebuild');
+             DROP TRIGGER IF EXISTS memories_ai;
+             DROP TRIGGER IF EXISTS memories_ad;
+             DROP TRIGGER IF EXISTS memories_au;
+             DROP TABLE IF EXISTS memories_fts;
+             DROP TABLE IF EXISTS memories;
+             CREATE TABLE memories (
+                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT UNIQUE NOT NULL,
+                 title TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 tags_json TEXT NOT NULL,
+                 anchors_json TEXT NOT NULL,
+                 usefulness_hits INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE VIRTUAL TABLE memories_fts USING fts5(
+                 title, tags_json, body, anchors_json,
+                 content='memories', content_rowid='rowid',
+                 tokenize=\"porter unicode61 tokenchars '-_./:'\"
+             );",
+        )
+        .expect("downgrade to v1 schema");
+    }
+
+    // Step 1: Non-rebuild RW caller (`record_evidence`) opens the v1 DB FIRST!
+    // This triggers `init_schema()` v1 -> v2 (dropping derived tables and setting `needs_full_rebuild = '1'`).
+    let ev = vault
+        .record_evidence(RecordEvidenceRequest {
+            role: Role::Tool,
+            source_system: SourceSystem::TestRunner,
+            project_id: fact_a.project_id.clone(),
+            actor_harness: Some("claude-code".to_string()),
+            orchestrator: None,
+            session_id: Some("sess_v1_upgrade".to_string()),
+            command: Some("cargo test".to_string()),
+            exit_code: Some(0),
+            raw_content: "test result: ok. 12 passed".to_string(),
+        })
+        .expect("record_evidence on legacy v1 db");
+
+    // DB must STILL be flagged `needs_full_rebuild = true` before sync/rebuild runs!
+    {
+        let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro");
+        assert!(ro.is_index_schema_current());
+        assert!(ro.needs_full_rebuild().expect("needs_full_rebuild"));
+    }
+
+    // Step 2: `sync_dirty_markdown()` runs next — MUST run full rebuild (NOT human-edit
+    // reconciliation!) and return the synchronized Markdown FILE count (not entry count).
+    // Expected entry Markdown files: 3 global starters + facts.md + lessons.md + decisions.md = 6 files.
+    let synced_files = vault
+        .sync_dirty_markdown()
+        .expect("sync_dirty_markdown after record_evidence");
+    assert_eq!(
+        synced_files, 6,
+        "sync_dirty_markdown on schema upgrade must return indexed file count (6), not entry count (3)"
+    );
+
+    // `needs_full_rebuild` flag is now cleared and subsequent clean sync returns 0.
+    {
+        let ro = IndexDb::open_read_only(&vault.db_path()).expect("open ro after sync");
+        assert!(!ro.needs_full_rebuild().expect("cleared after rebuild"));
+
+        let a_after = ro.get_memory(&fact_a.id).expect("get a").expect("a exists");
+        assert_eq!(
+            a_after.lane,
+            Lane::A,
+            "Lane A MUST NOT be promoted to Lane B"
+        );
+        assert_eq!(a_after.trust_tier, TrustTier::ToolGrounded);
+        assert_eq!(a_after.source_system, SourceSystem::TestRunner);
+
+        let c_after = ro.get_memory(&adv_c.id).expect("get c").expect("c exists");
+        assert_eq!(
+            c_after.lane,
+            Lane::C,
+            "Lane C MUST NOT be promoted to Lane B"
+        );
+        assert_eq!(c_after.trust_tier, TrustTier::AgentAdvisory);
+        assert_eq!(c_after.source_system, SourceSystem::Cli);
+
+        let b_after = ro.get_memory(&dec_b.id).expect("get b").expect("b exists");
+        assert_eq!(b_after.lane, Lane::B);
+    }
+    assert_eq!(vault.sync_dirty_markdown().expect("clean sync"), 0);
+
+    // Evidence recorded during the upgrade step survived intact, and audit chain is valid!
+    let (_, ev_body) = vault.read_ref(&ev.ref_id).expect("read_ref after rebuild");
+    assert_eq!(ev_body, "test result: ok. 12 passed");
+    let (_, chain_valid, wal_ok) = vault.verify_wal_and_audit().expect("verify audit");
+    assert!(chain_valid);
+    assert!(wal_ok);
+
+    // Tiny-budget guard: when `header + footer` would exceed `max_tokens`, context() MUST NOT
+    // overflow the budget by appending `(+N omitted; ...)`!
+    let tiny_ctx = vault
+        .context(Some(&main_repo), Some(25))
+        .expect("tiny budget context");
+    assert!(
+        tiny_ctx.estimated_tokens <= 25,
+        "tiny context exceeded 25-token budget: {} tokens\n{}",
+        tiny_ctx.estimated_tokens,
+        tiny_ctx.rendered_markdown
+    );
+    assert!(
+        !tiny_ctx.rendered_markdown.contains("omitted;"),
+        "omitted footer must be suppressed when it would overflow a tiny budget"
+    );
+}

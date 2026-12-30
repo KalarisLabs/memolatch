@@ -439,21 +439,21 @@ impl Vault {
         }
 
         let disk_files = discover_entry_markdown_files(&self.root);
-        let (cached_map, schema_current): (BTreeMap<String, VaultFileRecord>, bool) = {
+        let (cached_map, needs_rebuild): (BTreeMap<String, VaultFileRecord>, bool) = {
             let ro = IndexDb::open_read_only(&db_path)?;
-            if ro.is_index_schema_current() {
+            if ro.needs_full_rebuild()? {
+                (BTreeMap::new(), true)
+            } else {
                 let files = ro
                     .list_vault_files()?
                     .into_iter()
                     .map(|r| (r.rel_path.clone(), r))
                     .collect();
-                (files, true)
-            } else {
-                (BTreeMap::new(), false)
+                (files, false)
             }
         };
-        if !schema_current {
-            return self.rebuild();
+        if needs_rebuild {
+            return self.with_write_lock(|| self.rebuild_locked().map(|(_entries, files)| files));
         }
 
         let mut dirty_paths: Vec<String> = Vec::new();
@@ -484,7 +484,9 @@ impl Vault {
         }
 
         self.with_write_lock(|| {
-            self.ensure_index_schema_current_locked()?;
+            if self.needs_full_rebuild_locked() {
+                return self.rebuild_locked().map(|(_entries, files)| files);
+            }
             let cfg =
                 load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
             let mut db = IndexDb::open_read_write(&db_path)?;
@@ -1913,11 +1915,12 @@ impl Vault {
                 }
             }
         }
+        let budget_bytes = budget.saturating_mul(4);
         if omitted > 0 {
-            let _ = writeln!(
-                rendered,
-                "\n(+{omitted} omitted; run memolatch recall \"<query>\")"
-            );
+            let footer = format!("\n(+{omitted} omitted; run memolatch recall \"<query>\")\n");
+            if rendered.len().saturating_add(footer.len()) <= budget_bytes {
+                rendered.push_str(&footer);
+            }
         }
 
         let [
@@ -1997,23 +2000,28 @@ impl Vault {
     /// Deleting `.latch/index.sqlite` and calling `rebuild()` loses zero data
     /// and yields bit-identical `context()` and `recall()` outputs.
     pub fn rebuild(&self) -> Result<usize> {
-        self.with_write_lock(|| self.rebuild_locked())
+        self.with_write_lock(|| self.rebuild_locked().map(|(entries, _files)| entries))
+    }
+
+    fn needs_full_rebuild_locked(&self) -> bool {
+        let db_path = self.db_path();
+        db_path.is_file()
+            && IndexDb::open_read_only(&db_path)
+                .is_ok_and(|ro| ro.needs_full_rebuild().unwrap_or(true))
     }
 
     fn ensure_index_schema_current_locked(&self) -> Result<()> {
-        let db_path = self.db_path();
-        if db_path.is_file()
-            && IndexDb::open_read_only(&db_path).is_ok_and(|ro| !ro.is_index_schema_current())
-        {
-            self.rebuild_locked()?;
+        if self.needs_full_rebuild_locked() {
+            let _ = self.rebuild_locked()?;
         }
         Ok(())
     }
 
-    fn rebuild_locked(&self) -> Result<usize> {
+    fn rebuild_locked(&self) -> Result<(usize, usize)> {
         let cfg =
             load_config_from_disk(&self.config_path()).unwrap_or_else(|_| self.config.clone());
         let mut db = IndexDb::open_read_write(&self.db_path())?;
+        db.mark_needs_full_rebuild()?;
         db.clear_derived_tables()?;
 
         // 1. Restore SHA-256 audit_ledger from `.latch/audit.jsonl` if needed,
@@ -2256,7 +2264,8 @@ impl Vault {
             let _ = db.add_lineage_edge(edge);
         }
 
-        Ok(count)
+        db.clear_needs_full_rebuild()?;
+        Ok((count, md_files.len()))
     }
 
     /// Runs `memolatch doctor`'s live storage integrity check: verifies the

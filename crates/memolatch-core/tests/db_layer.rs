@@ -1709,6 +1709,38 @@ fn fts5_code_token_expansion_clean_anchors_query_trimming_and_or_stopwords() {
         );
     }
 
+    // Recall snippets MUST run over clean real `body` text and NEVER contain
+    // appended synthetic sub-tokens when matching via `fts_expanded` or `anchors_text`!
+    let busy_snippet = ro
+        .search_fts(&RecallQuery {
+            query: "mutation".to_string(),
+            ..RecallQuery::default()
+        })
+        .expect("mutation search")[0]
+        .snippet
+        .clone()
+        .expect("real body snippet for sub-token match");
+    assert!(busy_snippet.contains("VaultMutation"));
+    assert!(
+        !busy_snippet.contains("vault mutation") && !busy_snippet.contains("sqlite busy"),
+        "snippet leaked synthetic expanded sub-tokens: {busy_snippet}"
+    );
+
+    let jwt_snippet = ro
+        .search_fts(&RecallQuery {
+            query: "jwt".to_string(),
+            ..RecallQuery::default()
+        })
+        .expect("jwt search")[0]
+        .snippet
+        .clone()
+        .expect("real body snippet for anchor sub-token match");
+    assert!(jwt_snippet.contains("Verifies bearer signatures"));
+    assert!(
+        !jwt_snippet.contains("src auth jwt"),
+        "snippet leaked synthetic anchor sub-tokens: {jwt_snippet}"
+    );
+
     // Natural-language query falling back to OR mode MUST skip trivial English stopwords
     // so `mem_noise` (matching only `how`, `does`, `this`) is NOT returned!
     let nl_hits = ro
@@ -1784,12 +1816,18 @@ fn legacy_v1_index_sqlite_auto_upgrades_to_v2_schema_preserving_audit_and_eviden
     // Read-only open detects the outdated index schema cleanly without mutating.
     let ro_old = IndexDb::open_read_only(&db_path).expect("open ro v1");
     assert!(!ro_old.is_index_schema_current());
+    assert!(ro_old.needs_full_rebuild().expect("v1 needs rebuild"));
     assert_eq!(ro_old.index_schema_version().expect("v1 index ver"), 1);
     drop(ro_old);
 
-    // Read-write open auto-recreates the v2 derived tables cleanly and passes FTS5 integrity check.
+    // Read-write open auto-recreates the v2 derived tables cleanly AND records
+    // `needs_full_rebuild = '1'` until a full Vault rebuild explicitly clears it.
     let mut rw = IndexDb::open_read_write(&db_path).expect("open rw upgrade");
     assert!(rw.is_index_schema_current());
+    assert!(
+        rw.needs_full_rebuild()
+            .expect("upgraded v2 must stay flagged until rebuild clears it")
+    );
     assert_eq!(rw.schema_version().expect("schema_version"), SCHEMA_VERSION);
     assert_eq!(
         rw.index_schema_version().expect("index_schema_version"),
@@ -1799,6 +1837,8 @@ fn legacy_v1_index_sqlite_auto_upgrades_to_v2_schema_preserving_audit_and_eviden
         rw.list_vault_files().expect("vault_files reset"),
         Vec::new()
     );
+    rw.clear_needs_full_rebuild().expect("clear rebuild flag");
+    assert!(!rw.needs_full_rebuild().expect("cleared rebuild flag"));
 
     let mem = sample_memory(
         "mem_upgraded",
@@ -1816,6 +1856,11 @@ fn legacy_v1_index_sqlite_auto_upgrades_to_v2_schema_preserving_audit_and_eviden
         .expect("search upgraded");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entry.id, "mem_upgraded");
+    let upgraded_snip = hits[0].snippet.as_deref().expect("upgraded snippet");
+    assert!(
+        !upgraded_snip.contains("sqlite busy"),
+        "upgraded snippet must not include synthetic sub-tokens: {upgraded_snip}"
+    );
 
     rw.connection()
         .execute(

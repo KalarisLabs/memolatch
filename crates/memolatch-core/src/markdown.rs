@@ -826,10 +826,10 @@ pub fn render_vault_markdown_with_notes(
     }
 
     let clean_preamble = normalize_lf(preamble);
-    let trimmed_preamble = clean_preamble.trim_matches('\n');
+    let trimmed_preamble = join_trimmed_lf(&split_lines_zero_copy(&clean_preamble));
     if !trimmed_preamble.is_empty() {
         out.push('\n');
-        out.push_str(trimmed_preamble);
+        out.push_str(&trimmed_preamble);
         out.push('\n');
     }
 
@@ -849,10 +849,10 @@ pub fn render_vault_markdown_with_notes(
     }
 
     let clean_trailing = normalize_lf(trailing_notes);
-    let trimmed_trailing = clean_trailing.trim_matches('\n');
+    let trimmed_trailing = join_trimmed_lf(&split_lines_zero_copy(&clean_trailing));
     if !trimmed_trailing.is_empty() {
         out.push('\n');
-        out.push_str(trimmed_trailing);
+        out.push_str(&trimmed_trailing);
         out.push('\n');
     }
 

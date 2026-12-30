@@ -65,7 +65,7 @@ pub fn handle_hook(
     // 1. Cross-harness double/triple-fire guard (< 1 ms fast-path before SQLite I/O).
     // - Grok Build merges ~/.claude/settings.json + ~/.cursor/hooks.json + ~/.grok/hooks/*.json.
     // - Cursor Third-Party Imports merges ~/.claude/settings.json alongside ~/.cursor/hooks.json.
-    if should_suppress_double_fire(env, harness_id) {
+    if should_suppress_double_fire(env, harness_id, None) {
         return Ok(HookOutput {
             suppressed: true,
             ..HookOutput::default()
@@ -73,6 +73,13 @@ pub fn handle_hook(
     }
 
     let input = parse_hook_input(raw_stdin)?;
+    if should_suppress_double_fire(env, harness_id, Some(&input)) {
+        return Ok(HookOutput {
+            suppressed: true,
+            ..HookOutput::default()
+        });
+    }
+
     let cwd = resolve_effective_cwd(&input, env);
     let session_id = resolve_effective_session_id(&input, env);
     let orchestrator = resolve_effective_orchestrator(&input, env);
@@ -579,7 +586,11 @@ fn handle_pre_compact(
 // Internal normalization, guard, dedup & extraction helpers
 // ---------------------------------------------------------------------------
 
-fn should_suppress_double_fire(env: &OsEnv, harness_id: HarnessId) -> bool {
+fn should_suppress_double_fire(
+    env: &OsEnv,
+    harness_id: HarnessId,
+    input: Option<&HookInput>,
+) -> bool {
     let has_grok_event = env
         .grok_hook_event
         .as_deref()
@@ -601,12 +612,32 @@ fn should_suppress_double_fire(env: &OsEnv, harness_id: HarnessId) -> bool {
         return true;
     }
 
-    let has_cursor_version = env
+    if harness_id != HarnessId::ClaudeCode {
+        return false;
+    }
+
+    // Stdin `cursor_version` / `cursorVersion` unambiguously indicates a Cursor
+    // hook invocation (standalone `claude` CLI never emits it), even when
+    // Cursor's host process inherits `TERM_PROGRAM`.
+    let stdin_has_cursor_version =
+        input.is_some_and(|inp| extra_str(inp, &["cursor_version", "cursorVersion"]).is_some());
+
+    // Env `CURSOR_VERSION` alone suppresses only outside interactive integrated
+    // terminals (where `TERM_PROGRAM`, e.g., `vscode`, indicates a user-launched
+    // standalone `claude` CLI inheriting Cursor's environment).
+    let env_has_cursor_version = env
         .cursor_version
         .as_deref()
         .is_some_and(|v| !v.trim().is_empty());
-    has_cursor_version
-        && harness_id == HarnessId::ClaudeCode
+    let in_interactive_terminal = env
+        .term_program
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    let cursor_triggered =
+        stdin_has_cursor_version || (env_has_cursor_version && !in_interactive_terminal);
+
+    cursor_triggered
         && harness::file_contains_memolatch_hook(&env.home.join(".cursor").join("hooks.json"))
 }
 
@@ -1015,7 +1046,7 @@ fn extract_response_text(resp: &JsonValue) -> String {
     match resp {
         JsonValue::String(s) => s.trim().to_owned(),
         JsonValue::Object(map) => {
-            let mut parts = Vec::new();
+            let mut parts: Vec<String> = Vec::new();
             for key in [
                 "stdout",
                 "output",
@@ -1028,7 +1059,7 @@ fn extract_response_text(resp: &JsonValue) -> String {
             ] {
                 if let Some(val) = map.get(key).and_then(JsonValue::as_str) {
                     let trimmed = val.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && !parts.iter().any(|existing| existing == trimmed) {
                         parts.push(trimmed.to_owned());
                     }
                 }

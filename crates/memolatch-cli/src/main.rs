@@ -528,12 +528,23 @@ fn cmd_init(vault_override: Option<&Path>, args: &InitArgs) -> Result<ExitCode> 
     let bin = current_binary_path();
 
     if args.dry_run {
-        let requested: &[HarnessId] = if args.no_connect {
-            &[HarnessId::Generic]
+        let plan = if args.no_connect {
+            harness::DryRunPlan {
+                vault_root: root.to_string_lossy().into_owned(),
+                vault_would_create: !root.join(".latch").join("config.toml").exists(),
+                skill_targets: vec![
+                    env.canonical_agents_skills_dir()
+                        .join("memolatch")
+                        .join("SKILL.md")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
+                planned_harnesses: Vec::new(),
+                planned_files: Vec::new(),
+            }
         } else {
-            &[]
+            harness::preview_wiring(&env, &root, &[], &bin)?
         };
-        let plan = harness::preview_wiring(&env, &root, requested, &bin)?;
         if args.json {
             print_json!(&plan)?;
         } else {

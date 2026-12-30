@@ -250,10 +250,9 @@ CREATE TABLE IF NOT EXISTS memories (
     confirmed_sessions_json TEXT NOT NULL DEFAULT '[]',
     ttl_seconds             INTEGER,
     verified_at             TEXT,
-    fts_title               TEXT NOT NULL DEFAULT '',
-    fts_tags                TEXT NOT NULL DEFAULT '',
-    fts_body                TEXT NOT NULL DEFAULT '',
-    anchors_text            TEXT NOT NULL DEFAULT ''
+    tags_text               TEXT NOT NULL DEFAULT '',
+    anchors_text            TEXT NOT NULL DEFAULT '',
+    fts_expanded            TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_scope_proj_status_lane
@@ -263,30 +262,31 @@ CREATE INDEX IF NOT EXISTS idx_memories_md_rel_path
     ON memories(md_rel_path);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-    fts_title,
-    fts_tags,
-    fts_body,
+    title,
+    tags_text,
+    body,
     anchors_text,
+    fts_expanded,
     content='memories',
     content_rowid='rowid',
     tokenize="porter unicode61 tokenchars '-_./:'"
 );
 
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, fts_title, fts_tags, fts_body, anchors_text)
-    VALUES (new.rowid, new.fts_title, new.fts_tags, new.fts_body, new.anchors_text);
+    INSERT INTO memories_fts(rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES (new.rowid, new.title, new.tags_text, new.body, new.anchors_text, new.fts_expanded);
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, fts_title, fts_tags, fts_body, anchors_text)
-    VALUES ('delete', old.rowid, old.fts_title, old.fts_tags, old.fts_body, old.anchors_text);
+    INSERT INTO memories_fts(memories_fts, rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES ('delete', old.rowid, old.title, old.tags_text, old.body, old.anchors_text, old.fts_expanded);
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, fts_title, fts_tags, fts_body, anchors_text)
-    VALUES ('delete', old.rowid, old.fts_title, old.fts_tags, old.fts_body, old.anchors_text);
-    INSERT INTO memories_fts(rowid, fts_title, fts_tags, fts_body, anchors_text)
-    VALUES (new.rowid, new.fts_title, new.fts_tags, new.fts_body, new.anchors_text);
+    INSERT INTO memories_fts(memories_fts, rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES ('delete', old.rowid, old.title, old.tags_text, old.body, old.anchors_text, old.fts_expanded);
+    INSERT INTO memories_fts(rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES (new.rowid, new.title, new.tags_text, new.body, new.anchors_text, new.fts_expanded);
 END;
 
 CREATE TABLE IF NOT EXISTS lineage_edges (
@@ -359,7 +359,7 @@ const UPSERT_MEMORY_SQL: &str = "\
         md_rel_path, entry_blake3, wikilinks_json, source_system,
         worktree_head_sha, supersedes_id, superseded_by_id,
         confirmed_sessions_json, ttl_seconds, verified_at,
-        fts_title, fts_tags, fts_body, anchors_text
+        tags_text, anchors_text, fts_expanded
     ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
         ?9, ?10, ?11, ?12, ?13, ?14,
@@ -368,7 +368,7 @@ const UPSERT_MEMORY_SQL: &str = "\
         ?24, ?25, ?26, ?27,
         ?28, ?29, ?30,
         ?31, ?32, ?33,
-        ?34, ?35, ?36, ?37
+        ?34, ?35, ?36
     )
     ON CONFLICT(id) DO UPDATE SET
         scope                   = excluded.scope,
@@ -403,10 +403,9 @@ const UPSERT_MEMORY_SQL: &str = "\
         confirmed_sessions_json = excluded.confirmed_sessions_json,
         ttl_seconds             = excluded.ttl_seconds,
         verified_at             = excluded.verified_at,
-        fts_title               = excluded.fts_title,
-        fts_tags                = excluded.fts_tags,
-        fts_body                = excluded.fts_body,
-        anchors_text            = excluded.anchors_text";
+        tags_text               = excluded.tags_text,
+        anchors_text            = excluded.anchors_text,
+        fts_expanded            = excluded.fts_expanded";
 
 impl IndexDb {
     /// Opens an existing SQLite index in strict read-only mode (`SQLITE_OPEN_READ_ONLY`,
@@ -495,7 +494,8 @@ impl IndexDb {
     }
 
     /// Returns `true` when the SQLite index matches the current vault
-    /// [`SCHEMA_VERSION`] and [`INDEX_SCHEMA_VERSION`] with all required tables.
+    /// [`SCHEMA_VERSION`] and [`INDEX_SCHEMA_VERSION`] with all required tables
+    /// and FTS5 columns.
     pub fn is_index_schema_current(&self) -> bool {
         let version_ok = self
             .conn
@@ -522,7 +522,7 @@ impl IndexDb {
                 .flatten()
                 .and_then(|v| v.parse::<u32>().ok())
                 == Some(INDEX_SCHEMA_VERSION);
-        index_version_ok
+        let tables_ok = index_version_ok
             && self
                 .conn
                 .query_row(
@@ -533,7 +533,42 @@ impl IndexDb {
                 .optional()
                 .ok()
                 .flatten()
+                .is_some();
+        tables_ok
+            && self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('memories') WHERE name = 'fts_expanded'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
                 .is_some()
+    }
+
+    /// Returns `true` when the SQLite index is on an older schema version OR
+    /// was upgraded in-place (clearing derived tables) and still requires a
+    /// deterministic full `Vault::rebuild()` from Markdown before incremental
+    /// sync or mutations.
+    pub fn needs_full_rebuild(&self) -> Result<bool> {
+        if !self.is_index_schema_current() {
+            return Ok(true);
+        }
+        Ok(self.get_meta("needs_full_rebuild")?.as_deref() == Some("1"))
+    }
+
+    /// Marks the index as requiring a full rebuild from Markdown (set during
+    /// schema upgrades and at the start of a rebuild for crash safety).
+    pub fn mark_needs_full_rebuild(&mut self) -> Result<()> {
+        self.set_meta("needs_full_rebuild", "1")
+    }
+
+    /// Clears the `needs_full_rebuild` flag in `meta` once a full rebuild from
+    /// Markdown has completed cleanly.
+    pub fn clear_needs_full_rebuild(&mut self) -> Result<()> {
+        self.set_meta("needs_full_rebuild", "0")
     }
 
     /// Starts a write transaction using `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`),
@@ -552,9 +587,21 @@ impl IndexDb {
     /// missing or outdated), derived tables (`memories_fts`, sync triggers,
     /// `memories`, `vault_files`) are dropped and recreated cleanly while
     /// preserving `audit_ledger`, `evidence_refs`, `harness_state`, `hook_dedup`,
-    /// `lineage_edges`, and `entry_confirmations`.
+    /// `lineage_edges`, and `entry_confirmations`, and `needs_full_rebuild = '1'`
+    /// is recorded so the next vault operation runs a full `Vault::rebuild()`
+    /// instead of misclassifying existing Markdown entries as human edits.
     pub fn init_schema(&mut self) -> Result<()> {
         let tx = self.begin_immediate()?;
+        let had_prior_tables = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('memories', 'vault_files', 'meta')",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
         let existing_index_version = tx
             .query_row(
                 "SELECT value FROM meta WHERE key = 'index_schema_version'",
@@ -565,7 +612,19 @@ impl IndexDb {
             .ok()
             .flatten()
             .and_then(|v| v.parse::<u32>().ok());
-        if existing_index_version != Some(INDEX_SCHEMA_VERSION) {
+        let has_fts_expanded = tx
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('memories') WHERE name = 'fts_expanded'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        let needs_recreate = existing_index_version != Some(INDEX_SCHEMA_VERSION)
+            || (had_prior_tables && !has_fts_expanded);
+        if needs_recreate {
             tx.execute_batch(
                 "DROP TRIGGER IF EXISTS memories_ai;
                  DROP TRIGGER IF EXISTS memories_ad;
@@ -584,6 +643,17 @@ impl IndexDb {
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('index_schema_version', ?1)",
             [INDEX_SCHEMA_VERSION.to_string()],
         )?;
+        if had_prior_tables && needs_recreate {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('needs_full_rebuild', '1')",
+                [],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('needs_full_rebuild', '0')",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1457,7 +1527,7 @@ impl IndexDb {
         let capped_limit = query.limit.min(MAX_RECALL_LIMIT);
         let mut sql = format!(
             "SELECT {MEMORY_SELECT_COLS},
-                    bm25(memories_fts, 10.0, 5.0, 2.0, 1.0) AS rank_bm25,
+                    bm25(memories_fts, 10.0, 5.0, 2.0, 1.5, 1.0) AS rank_bm25,
                     snippet(memories_fts, 2, '[', ']', '...', 16) AS body_snippet
              FROM memories_fts
              JOIN memories m ON m.rowid = memories_fts.rowid
@@ -1491,7 +1561,9 @@ impl IndexDb {
                 effective_freshness,
                 query.project_id.as_deref(),
             );
-            let snippet = snippet_raw.filter(|s| !s.trim().is_empty());
+            let snippet = snippet_raw
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| build_body_excerpt(&entry.body, 160));
             scored.push(RecallHit {
                 entry,
                 effective_freshness,
@@ -1961,10 +2033,10 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
     } else {
         None
     };
-    let fts_title = expand_code_tokens_for_fts(&entry.title);
-    let fts_tags = build_tags_fts_text(&entry.tags);
-    let fts_body = expand_code_tokens_for_fts(&entry.body);
-    let anchors_text = build_anchors_fts_text(&entry.anchors);
+    let tags_text = build_tags_text(&entry.tags);
+    let anchors_text = build_anchors_text(&entry.anchors);
+    let fts_expanded =
+        collect_code_subtokens_for_fts(&[&entry.title, &tags_text, &entry.body, &anchors_text]);
 
     stmt.execute(rusqlite::params![
         entry.id,
@@ -2000,10 +2072,9 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
         confirmed_sessions_json,
         ttl_seconds,
         entry.verified_at,
-        fts_title,
-        fts_tags,
-        fts_body,
+        tags_text,
         anchors_text,
+        fts_expanded,
     ])?;
     Ok(())
 }
@@ -2430,14 +2501,33 @@ pub fn expand_code_tokens_for_fts(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-
-    let raw_tokens = scan_raw_code_tokens(text);
-    if raw_tokens.is_empty() {
+    let extra = collect_code_subtokens_for_fts(&[text]);
+    if extra.is_empty() {
         return text.to_owned();
     }
+    let mut out = String::with_capacity(text.len() + 1 + extra.len());
+    out.push_str(text);
+    out.push(' ');
+    out.push_str(&extra);
+    out
+}
 
-    // Seed `seen` with lowercased raw tokens already present verbatim in `text`
-    // so only genuinely new sub-tokens are appended.
+/// Extracts only newly derived code sub-tokens across `texts` (omitting raw
+/// tokens already present verbatim in `texts`) for the dedicated `fts_expanded`
+/// FTS5 column so `snippet()` over real `body` never displays synthetic tails.
+fn collect_code_subtokens_for_fts(texts: &[&str]) -> String {
+    let mut raw_tokens: Vec<&str> = Vec::new();
+    for text in texts {
+        if !text.is_empty() {
+            raw_tokens.extend(scan_raw_code_tokens(text));
+        }
+    }
+    if raw_tokens.is_empty() {
+        return String::new();
+    }
+
+    // Seed `seen` with lowercased raw tokens already present verbatim so only
+    // genuinely new sub-tokens are placed into `fts_expanded`.
     let mut seen: HashSet<String> = HashSet::with_capacity(raw_tokens.len() * 2);
     for tok in &raw_tokens {
         seen.insert(tok.to_lowercase());
@@ -2504,18 +2594,7 @@ pub fn expand_code_tokens_for_fts(text: &str) -> String {
         }
     }
 
-    if extra.is_empty() {
-        return text.to_owned();
-    }
-
-    let extra_len: usize = extra.iter().map(|s| s.len() + 1).sum();
-    let mut out = String::with_capacity(text.len() + extra_len);
-    out.push_str(text);
-    for sub in extra {
-        out.push(' ');
-        out.push_str(&sub);
-    }
-    out
+    extra.join(" ")
 }
 
 fn scan_raw_code_tokens(text: &str) -> Vec<&str> {
@@ -2561,35 +2640,42 @@ fn split_camel_case_parts(segment: &str) -> Vec<&str> {
     parts
 }
 
-fn build_tags_fts_text(tags: &[String]) -> String {
-    let raw: String = tags
-        .iter()
+fn build_tags_text(tags: &[String]) -> String {
+    tags.iter()
         .map(|t| t.trim())
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    if raw.is_empty() {
-        String::new()
-    } else {
-        expand_code_tokens_for_fts(&raw)
-    }
+        .join(" ")
 }
 
 /// Builds clean FTS5 anchor text from anchor paths/symbols only (omitting JSON
 /// field names like `"kind"`, `"file"`, `"path"`, `"blake3"`, `"commit"` and
-/// raw 64-char hex digests), expanded with deterministic code sub-tokens.
-fn build_anchors_fts_text(anchors: &[FileAnchor]) -> String {
-    let raw: String = anchors
+/// raw 64-char hex digests).
+fn build_anchors_text(anchors: &[FileAnchor]) -> String {
+    anchors
         .iter()
         .map(|a| a.path.trim())
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    if raw.is_empty() {
-        String::new()
-    } else {
-        expand_code_tokens_for_fts(&raw)
+        .join(" ")
+}
+
+/// Builds a clean single-line truncated excerpt of real `body` text used as a
+/// snippet fallback when the FTS5 match occurred outside the `body` column.
+fn build_body_excerpt(body: &str, max_bytes: usize) -> Option<String> {
+    let single = body.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}...", &trimmed[..end]))
 }
 
 /// Trims leading `./`, `/`, `-`, and `:` (preserving leading `.` on dotfiles

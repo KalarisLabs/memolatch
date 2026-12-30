@@ -1387,11 +1387,22 @@ fn parse_and_render_preserve_trailing_h2_headings_plain_paragraphs_and_fences() 
         "## Trailing Archive\n\nArchived paragraph."
     );
 
-    // 4. Documents without trailing text keep empty `trailing_notes` and match `render_vault_markdown_with_preamble`.
+    // 4. Documents without trailing text (or with whitespace-only trailing notes/preamble)
+    //    keep empty `trailing_notes` and stay strictly idempotent with `render_vault_markdown_with_preamble`.
     let clean_parsed = parse_vault_markdown(&base_rendered).expect("parse clean doc");
     assert_eq!(clean_parsed.trailing_notes, "");
     assert_eq!(
-        render_vault_markdown_with_notes(&meta, "Global Decisions", "", "", &[entry]),
+        render_vault_markdown_with_notes(
+            &meta,
+            "Global Decisions",
+            "",
+            "",
+            std::slice::from_ref(&entry),
+        ),
+        base_rendered
+    );
+    assert_eq!(
+        render_vault_markdown_with_notes(&meta, "Global Decisions", "   \n\t ", "   \n", &[entry]),
         base_rendered
     );
 }

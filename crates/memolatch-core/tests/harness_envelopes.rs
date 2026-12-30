@@ -1533,3 +1533,131 @@ fn cursor_version_suppresses_claude_code_only_when_cursor_hooks_wired_and_captur
     assert_eq!(copilot_ev.command.as_deref(), Some("pytest tests/api"));
     assert!(copilot_body.contains("8 passed in 0.2s"));
 }
+
+#[test]
+fn standalone_claude_in_cursor_integrated_terminal_not_muted_while_cursor_stdin_still_suppresses() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_fake_git_repo(&repo);
+
+    let vault_root = home.join(".memolatch");
+    let vault = init_seeded_vault(&vault_root, &repo);
+    let bin = tmp.path().join("memolatch");
+    fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let mut env = OsEnv::for_test(home);
+    connect_harnesses(&env, &vault_root, &bin, &[HarnessId::Cursor]).unwrap();
+
+    // Standalone `claude` CLI launched inside Cursor's integrated terminal inherits
+    // CURSOR_VERSION alongside TERM_PROGRAM=vscode, and sends normal Claude stdin JSON
+    // without a `cursor_version` field: MUST NOT be muted!
+    env.cursor_version = Some("0.50.0".to_owned());
+    env.term_program = Some("vscode".to_owned());
+
+    let terminal_claude = handle_hook(
+        &vault,
+        &env,
+        HookEvent::SessionStart,
+        HarnessId::ClaudeCode,
+        &json!({
+            "session_id": "claude-in-cursor-terminal",
+            "cwd": repo.to_string_lossy()
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !terminal_claude.suppressed,
+        "standalone Claude CLI inside Cursor integrated terminal must not be suppressed"
+    );
+    assert!(terminal_claude.additional_context.is_some());
+
+    // Conversely, an actual Cursor hook fire carries `cursor_version` in stdin JSON
+    // and MUST still be suppressed cleanly even if TERM_PROGRAM=vscode is inherited.
+    let cursor_stdin_fire = handle_hook(
+        &vault,
+        &env,
+        HookEvent::SessionStart,
+        HarnessId::ClaudeCode,
+        &json!({
+            "session_id": "cursor-third-party-import",
+            "cwd": repo.to_string_lossy(),
+            "cursor_version": "0.50.0"
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(cursor_stdin_fire.suppressed);
+    assert_eq!(
+        render_hook_stdout(
+            HarnessId::ClaudeCode,
+            HookEvent::SessionStart,
+            &cursor_stdin_fire
+        )
+        .unwrap(),
+        "{}"
+    );
+}
+
+#[test]
+fn post_tool_response_text_deduplicates_identical_aliases_preserving_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    init_fake_git_repo(&repo);
+
+    let vault = init_seeded_vault(&home.join(".memolatch"), &repo);
+    let env = OsEnv::for_test(home);
+
+    // Repeat a ~9 KiB payload identically across 4 response aliases plus a distinct stderr tail.
+    // Without deduplication (4 * 9 KiB = 36 KiB > 16 KiB cap), stderr would be truncated away.
+    let marker = "UNIQUE_STDOUT_LINE_MARKER_42";
+    let repeated_stdout = format!("{marker}\n{}", "x".repeat(9 * 1024));
+    let stderr_tail = "STDERR_DIAGNOSTIC_MUST_SURVIVE";
+
+    let out = handle_hook(
+        &vault,
+        &env,
+        HookEvent::PostTool,
+        HarnessId::CopilotCli,
+        &json!({
+            "sessionId": "dedup-resp-1",
+            "cwd": repo.to_string_lossy(),
+            "toolName": "bash",
+            "toolCallId": "dedup-tc-1",
+            "toolArgs": { "command": "cargo test --workspace" },
+            "toolResult": {
+                "exitCode": 1,
+                "stdout": repeated_stdout,
+                "output": repeated_stdout,
+                "text": repeated_stdout,
+                "textResultForLlm": repeated_stdout,
+                "stderr": stderr_tail
+            }
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+
+    let (_, body) = vault
+        .read_ref(out.recorded_ref_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(
+        body.matches(marker).count(),
+        1,
+        "identical response aliases must be deduplicated instead of repeated"
+    );
+    assert!(
+        body.contains(stderr_tail),
+        "stderr must not be crowded out by duplicated stdout/textResultForLlm aliases"
+    );
+}

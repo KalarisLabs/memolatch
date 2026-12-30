@@ -2191,6 +2191,18 @@ fn copilot_cli_respects_copilot_home_schema_and_cleans_legacy_hooks_on_connect_a
         read_json(&legacy_path)["hooks"]["sessionStart"][0]["command"],
         "echo keep-copilot-user"
     );
+
+    // Regression (CodeAnt #1): a pre-existing user-created version-only hooks.json with empty
+    // hooks map (0 MemoLatch entries) must NEVER be deleted or modified on connect.
+    let version_only = "{\"version\": 1, \"hooks\": {}}\n";
+    fs::write(&legacy_path, version_only).unwrap();
+    let reconnect = connect_harnesses(&env, &vault, &bin, &[HarnessId::CopilotCli]).unwrap();
+    assert!(
+        legacy_path.is_file(),
+        "connect must never delete unrelated version-only legacy hooks.json"
+    );
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), version_only);
+    assert!(!reconnect.files_written.contains(&legacy_path));
 }
 
 #[test]
@@ -2402,13 +2414,33 @@ fn doctor_checks_path_visibility_and_claude_codex_memory_coexistence() {
     fs::create_dir_all(home.join(".claude")).unwrap();
     fs::create_dir_all(home.join(".codex")).unwrap();
 
-    let bin = create_fake_binary(tmp.path(), "memolatch");
+    let native_bin_name = if cfg!(windows) {
+        "memolatch.exe"
+    } else {
+        "memolatch"
+    };
+    let install_bin_dir = if cfg!(windows) {
+        home.join("AppData")
+            .join("Local")
+            .join("memolatch")
+            .join("bin")
+    } else {
+        home.join(".local").join("bin")
+    };
+    fs::create_dir_all(&install_bin_dir).unwrap();
 
-    // 1. Unix PATH missing binary & ~/.local/bin -> Warn (never Fail!)
+    // Put a differently-named executable inside `empty_dir` and point `binary_path` at it:
+    // doctor must NEVER return a false Pass from directory membership alone.
+    let other_bin = create_fake_binary(&empty_dir, "harness_wiring-test-bin");
+    let joined_path = std::env::join_paths([&empty_dir, &install_bin_dir])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. Native host PATH contains empty install dir + differently-named binary -> Warn (never Fail!)
     let mut env = OsEnv::for_test(home.clone());
-    env.os = "linux".to_owned();
-    env.path_env = Some(empty_dir.to_string_lossy().into_owned());
-    env.binary_path = Some(bin.clone());
+    env.path_env = Some(joined_path);
+    env.binary_path = Some(other_bin);
 
     let checks = check_coexistence_and_harnesses(&env, &vault);
     let path_chk = checks
@@ -2416,12 +2448,17 @@ fn doctor_checks_path_visibility_and_claude_codex_memory_coexistence() {
         .find(|c| c.id == "env.path_visibility")
         .unwrap();
     assert_eq!(path_chk.status, DoctorStatus::Warn);
+    let expected_remediation_hint = if cfg!(windows) {
+        "%LOCALAPPDATA%\\memolatch\\bin"
+    } else {
+        ".local/bin"
+    };
     assert!(
         path_chk
             .remediation
             .as_deref()
             .unwrap()
-            .contains(".local/bin")
+            .contains(expected_remediation_hint)
     );
 
     // Claude settings absent/default & Codex without memories/ -> Pass (never Fail!)
@@ -2437,9 +2474,8 @@ fn doctor_checks_path_visibility_and_claude_codex_memory_coexistence() {
         .unwrap();
     assert_eq!(codex_mem.status, DoctorStatus::Pass);
 
-    // 2. Adding ~/.local/bin to PATH makes env.path_visibility Pass
-    let local_bin = home.join(".local").join("bin");
-    env.path_env = Some(format!("{}:{}", empty_dir.display(), local_bin.display()));
+    // 2. Placing an actual `memolatch` / `memolatch.exe` inside a PATH dir makes env.path_visibility Pass
+    create_fake_binary(&install_bin_dir, native_bin_name);
     let checks_on_path = check_coexistence_and_harnesses(&env, &vault);
     assert_eq!(
         checks_on_path
@@ -2496,14 +2532,16 @@ fn doctor_checks_path_visibility_and_claude_codex_memory_coexistence() {
         DoctorStatus::Pass
     );
 
-    // 5. Windows PATH visibility check uses `;` separator and %LOCALAPPDATA%\memolatch\bin
-    let local_app_data = home.join("AppData").join("Local");
+    // 5. Simulated Windows PATH visibility check uses `;` separator and requires actual memolatch.exe
+    let local_app_data = home.join("WinAppData").join("Local");
     let win_bin_dir = local_app_data.join("memolatch").join("bin");
+    fs::create_dir_all(&win_bin_dir).unwrap();
     let mut win_env = OsEnv::for_test(home);
     win_env.os = "windows".to_owned();
     win_env.local_app_data = Some(local_app_data);
-    win_env.path_env = Some(empty_dir.to_string_lossy().into_owned());
+    win_env.path_env = Some(format!("{};{}", empty_dir.display(), win_bin_dir.display()));
 
+    // Empty %LOCALAPPDATA%\memolatch\bin on PATH without memolatch.exe -> Warn
     let win_missing = check_coexistence_and_harnesses(&win_env, &vault);
     let win_warn = win_missing
         .iter()
@@ -2518,7 +2556,8 @@ fn doctor_checks_path_visibility_and_claude_codex_memory_coexistence() {
             .contains("%LOCALAPPDATA%\\memolatch\\bin")
     );
 
-    win_env.path_env = Some(format!("{};{}", empty_dir.display(), win_bin_dir.display()));
+    // Creating memolatch.exe inside %LOCALAPPDATA%\memolatch\bin -> Pass
+    create_fake_binary(&win_bin_dir, "memolatch.exe");
     let win_present = check_coexistence_and_harnesses(&win_env, &vault);
     assert_eq!(
         win_present

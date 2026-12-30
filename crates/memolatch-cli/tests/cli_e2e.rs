@@ -1119,14 +1119,26 @@ fn init_and_connect_dry_run_preview_without_writing_any_files() {
         "init --dry-run must leave $HOME completely untouched"
     );
 
-    // 2. `memolatch init --no-connect --dry-run --json` plans only the universal skill.
+    // 2. `memolatch init --no-connect --dry-run --json` skips all harnesses (no `generic` sentinel)
+    //    and plans only the canonical universal skill copy with zero disk writes.
     let no_connect_plan = run_json(memolatch_cmd(&home, &vault, &repo).args([
         "init",
         "--no-connect",
         "--dry-run",
         "--json",
     ]));
+    assert_eq!(
+        Path::new(no_connect_plan["vault_root"].as_str().unwrap()),
+        vault.as_path()
+    );
     assert_eq!(no_connect_plan["vault_would_create"], true);
+    assert!(
+        no_connect_plan["planned_harnesses"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "init --no-connect --dry-run must emit empty planned_harnesses (no Generic sentinel): {no_connect_plan}"
+    );
     assert!(
         no_connect_plan["planned_files"]
             .as_array()
@@ -1134,6 +1146,32 @@ fn init_and_connect_dry_run_preview_without_writing_any_files() {
             .is_empty(),
         "init --no-connect --dry-run must not plan harness config patches: {no_connect_plan}"
     );
+    let no_connect_skills: Vec<&str> = no_connect_plan["skill_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        no_connect_skills.len(),
+        1,
+        "init --no-connect --dry-run should list only the canonical universal skill: {no_connect_skills:?}"
+    );
+    assert_eq!(
+        Path::new(no_connect_skills[0]),
+        home.join(".agents")
+            .join("skills")
+            .join("memolatch")
+            .join("SKILL.md")
+    );
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["init", "--no-connect", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "auto-connect skipped (--no-connect)",
+        ))
+        .stdout(predicate::str::contains("SKILL.md"));
     assert!(!vault.exists());
     assert_eq!(snapshot_tree(&home), home_before);
 
