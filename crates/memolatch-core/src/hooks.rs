@@ -1,7 +1,7 @@
-//! Native coding-agent lifecycle hook normalizer, `GROK_HOOK_EVENT` double-fire
-//! guard, SQLite event idempotency dedup ring, deterministic `inbox/` receipt
-//! capture, prompt-cache-safe context routing, and harness-specific stdout JSON
-//! envelope emitter.
+//! Native coding-agent lifecycle hook normalizer, `GROK_HOOK_EVENT` /
+//! `CURSOR_VERSION` double-fire guard, SQLite event idempotency dedup ring,
+//! deterministic `inbox/` receipt capture, prompt-cache-safe context routing,
+//! and harness-specific stdout JSON envelope emitter.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -52,8 +52,8 @@ pub fn parse_hook_input(raw_stdin: &str) -> Result<HookInput> {
 }
 
 /// Dispatches a native coding-agent lifecycle hook deterministically with zero
-/// LLM calls, enforcing the Grok Build double-fire guard, SQLite dedup ring,
-/// prompt-cache-safe L0/L1 context delivery, and sanitized `inbox/` capture.
+/// LLM calls, enforcing the Grok Build & Cursor double-fire guard, SQLite dedup
+/// ring, prompt-cache-safe L0/L1 context delivery, and sanitized `inbox/` capture.
 pub fn handle_hook(
     vault: &Vault,
     env: &OsEnv,
@@ -62,9 +62,10 @@ pub fn handle_hook(
     raw_stdin: &str,
     binary_path: Option<&Path>,
 ) -> Result<HookOutput> {
-    // 1. Grok Build double/triple-fire guard (< 1 ms fast-path before any I/O).
-    // Grok Build merges ~/.claude/settings.json + ~/.cursor/hooks.json + ~/.grok/hooks/*.json.
-    if should_suppress_grok_double_fire(env, harness_id) {
+    // 1. Cross-harness double/triple-fire guard (< 1 ms fast-path before SQLite I/O).
+    // - Grok Build merges ~/.claude/settings.json + ~/.cursor/hooks.json + ~/.grok/hooks/*.json.
+    // - Cursor Third-Party Imports merges ~/.claude/settings.json alongside ~/.cursor/hooks.json.
+    if should_suppress_double_fire(env, harness_id, None) {
         return Ok(HookOutput {
             suppressed: true,
             ..HookOutput::default()
@@ -72,6 +73,13 @@ pub fn handle_hook(
     }
 
     let input = parse_hook_input(raw_stdin)?;
+    if should_suppress_double_fire(env, harness_id, Some(&input)) {
+        return Ok(HookOutput {
+            suppressed: true,
+            ..HookOutput::default()
+        });
+    }
+
     let cwd = resolve_effective_cwd(&input, env);
     let session_id = resolve_effective_session_id(&input, env);
     let orchestrator = resolve_effective_orchestrator(&input, env);
@@ -578,29 +586,59 @@ fn handle_pre_compact(
 // Internal normalization, guard, dedup & extraction helpers
 // ---------------------------------------------------------------------------
 
-fn should_suppress_grok_double_fire(env: &OsEnv, harness_id: HarnessId) -> bool {
+fn should_suppress_double_fire(
+    env: &OsEnv,
+    harness_id: HarnessId,
+    input: Option<&HookInput>,
+) -> bool {
     let has_grok_event = env
         .grok_hook_event
         .as_deref()
         .is_some_and(|v| !v.trim().is_empty());
-    if !has_grok_event {
-        return false;
-    }
-    match harness_id {
-        HarnessId::ClaudeCode | HarnessId::Cursor => {
-            env.grok_dir()
+    if has_grok_event
+        && matches!(harness_id, HarnessId::ClaudeCode | HarnessId::Cursor)
+        && (env
+            .grok_dir()
+            .join("hooks")
+            .join("memolatch.json")
+            .is_file()
+            || env
+                .home
+                .join(".grok")
                 .join("hooks")
                 .join("memolatch.json")
-                .is_file()
-                || env
-                    .home
-                    .join(".grok")
-                    .join("hooks")
-                    .join("memolatch.json")
-                    .is_file()
-        }
-        _ => false,
+                .is_file())
+    {
+        return true;
     }
+
+    if harness_id != HarnessId::ClaudeCode {
+        return false;
+    }
+
+    // Stdin `cursor_version` / `cursorVersion` unambiguously indicates a Cursor
+    // hook invocation (standalone `claude` CLI never emits it), even when
+    // Cursor's host process inherits `TERM_PROGRAM`.
+    let stdin_has_cursor_version =
+        input.is_some_and(|inp| extra_str(inp, &["cursor_version", "cursorVersion"]).is_some());
+
+    // Env `CURSOR_VERSION` alone suppresses only outside interactive integrated
+    // terminals (where `TERM_PROGRAM`, e.g., `vscode`, indicates a user-launched
+    // standalone `claude` CLI inheriting Cursor's environment).
+    let env_has_cursor_version = env
+        .cursor_version
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    let in_interactive_terminal = env
+        .term_program
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+
+    let cursor_triggered =
+        stdin_has_cursor_version || (env_has_cursor_version && !in_interactive_terminal);
+
+    cursor_triggered
+        && harness::file_contains_memolatch_hook(&env.home.join(".cursor").join("hooks.json"))
 }
 
 fn normalize_hook_input(input: &mut HookInput) {
@@ -913,6 +951,7 @@ fn extract_shell_command(input: &HookInput) -> Option<String> {
         ) || lower.contains("bash")
             || lower.contains("shell")
             || lower.contains("command")
+            || lower.contains("terminal")
     });
     if !is_shell_tool {
         return None;
@@ -922,21 +961,32 @@ fn extract_shell_command(input: &HookInput) -> Option<String> {
     match tool_input {
         JsonValue::String(s) => {
             let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        JsonValue::Object(map) => {
-            for key in ["command", "cmd", "CommandLine", "command_line", "script"] {
-                if let Some(val) = map.get(key).and_then(JsonValue::as_str) {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_owned());
-                    }
-                }
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.starts_with('{')
+                && let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(trimmed)
+                && let Some(cmd) = extract_command_from_object(&map)
+            {
+                Some(cmd)
+            } else {
+                Some(trimmed.to_owned())
             }
-            None
         }
+        JsonValue::Object(map) => extract_command_from_object(map),
         _ => None,
     }
+}
+
+fn extract_command_from_object(map: &Map<String, JsonValue>) -> Option<String> {
+    for key in ["command", "cmd", "CommandLine", "command_line", "script"] {
+        if let Some(val) = map.get(key).and_then(JsonValue::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn extract_exit_code(tool_response: Option<&JsonValue>) -> Option<i32> {
@@ -996,11 +1046,20 @@ fn extract_response_text(resp: &JsonValue) -> String {
     match resp {
         JsonValue::String(s) => s.trim().to_owned(),
         JsonValue::Object(map) => {
-            let mut parts = Vec::new();
-            for key in ["stdout", "output", "content", "text", "stderr", "error"] {
+            let mut parts: Vec<String> = Vec::new();
+            for key in [
+                "stdout",
+                "output",
+                "content",
+                "text",
+                "textResultForLlm",
+                "text_result_for_llm",
+                "stderr",
+                "error",
+            ] {
                 if let Some(val) = map.get(key).and_then(JsonValue::as_str) {
                     let trimmed = val.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && !parts.iter().any(|existing| existing == trimmed) {
                         parts.push(trimmed.to_owned());
                     }
                 }
@@ -1080,9 +1139,11 @@ fn resolve_allowed_transcript_path(candidate: &Path, env: &OsEnv) -> Option<Path
         env.xdg_config_home.join("devin"),
         env.home.join(".qwen"),
         env.home.join(".copilot"),
+        env.copilot_dir(),
         env.home.join(".omp"),
         env.omp_agent_dir(),
         env.home.join(".cline"),
+        env.home.join(".roo"),
         env.home.join("Documents").join("Cline"),
         env.goose_dir(),
         env.xdg_config_home.join("goose"),

@@ -43,8 +43,33 @@ const MAX_FTS_TOKEN_LEN: usize = 128;
 /// Maximum number of recall hits returned by a single query.
 const MAX_RECALL_LIMIT: usize = 256;
 
+/// Current disposable SQLite index & FTS5 schema version.
+///
+/// Bumping this version causes older `.latch/index.sqlite` files to drop and
+/// recreate their derived `memories`, `memories_fts`, and `vault_files` tables
+/// cleanly while preserving `audit_ledger`, `evidence_refs`, `harness_state`,
+/// and `hook_dedup`, and while keeping [`SCHEMA_VERSION`] (the Obsidian vault
+/// Markdown/config format version) stable.
+pub const INDEX_SCHEMA_VERSION: u32 = 2;
+
 /// Maximum traversal depth for lineage cycle checks and recursive descendant queries.
 const MAX_LINEAGE_DEPTH: usize = 64;
+
+/// Trivial English stopwords skipped when falling back from strict `AND` to `OR`
+/// matching so natural-language queries do not return stopword noise.
+const FTS_OR_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "is", "are", "to", "of", "in", "for", "on", "at", "by", "how", "does", "do",
+    "what", "why", "with", "from", "that", "this",
+];
+
+/// Match strategy for a single FTS5 query pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FtsQueryMode {
+    /// Require every extracted query token to match.
+    And,
+    /// Match any non-stopword query token (used as fallback when `And` yields 0 usable hits).
+    Or,
+}
 
 /// Cached metadata for a single Obsidian Markdown file in the vault, enabling
 /// stat-first incremental sync without re-hashing unchanged files.
@@ -211,7 +236,6 @@ CREATE TABLE IF NOT EXISTS memories (
     session_id              TEXT,
     worktree_branch         TEXT,
     confirm_count           INTEGER NOT NULL DEFAULT 1,
-    usefulness_hits         INTEGER NOT NULL DEFAULT 0,
     valid_from              TEXT NOT NULL,
     valid_to                TEXT,
     ingested_at             TEXT NOT NULL,
@@ -225,7 +249,10 @@ CREATE TABLE IF NOT EXISTS memories (
     superseded_by_id        TEXT,
     confirmed_sessions_json TEXT NOT NULL DEFAULT '[]',
     ttl_seconds             INTEGER,
-    verified_at             TEXT
+    verified_at             TEXT,
+    tags_text               TEXT NOT NULL DEFAULT '',
+    anchors_text            TEXT NOT NULL DEFAULT '',
+    fts_expanded            TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_scope_proj_status_lane
@@ -236,29 +263,30 @@ CREATE INDEX IF NOT EXISTS idx_memories_md_rel_path
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     title,
-    tags_json,
+    tags_text,
     body,
-    anchors_json,
+    anchors_text,
+    fts_expanded,
     content='memories',
     content_rowid='rowid',
     tokenize="porter unicode61 tokenchars '-_./:'"
 );
 
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, title, tags_json, body, anchors_json)
-    VALUES (new.rowid, new.title, new.tags_json, new.body, new.anchors_json);
+    INSERT INTO memories_fts(rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES (new.rowid, new.title, new.tags_text, new.body, new.anchors_text, new.fts_expanded);
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, title, tags_json, body, anchors_json)
-    VALUES ('delete', old.rowid, old.title, old.tags_json, old.body, old.anchors_json);
+    INSERT INTO memories_fts(memories_fts, rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES ('delete', old.rowid, old.title, old.tags_text, old.body, old.anchors_text, old.fts_expanded);
 END;
 
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, title, tags_json, body, anchors_json)
-    VALUES ('delete', old.rowid, old.title, old.tags_json, old.body, old.anchors_json);
-    INSERT INTO memories_fts(rowid, title, tags_json, body, anchors_json)
-    VALUES (new.rowid, new.title, new.tags_json, new.body, new.anchors_json);
+    INSERT INTO memories_fts(memories_fts, rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES ('delete', old.rowid, old.title, old.tags_text, old.body, old.anchors_text, old.fts_expanded);
+    INSERT INTO memories_fts(rowid, title, tags_text, body, anchors_text, fts_expanded)
+    VALUES (new.rowid, new.title, new.tags_text, new.body, new.anchors_text, new.fts_expanded);
 END;
 
 CREATE TABLE IF NOT EXISTS lineage_edges (
@@ -317,7 +345,7 @@ const MEMORY_SELECT_COLS: &str = "\
     m.id, m.scope, m.project_id, m.repo_slug, m.lane, m.kind, m.trust_tier, \
     m.status, m.freshness, m.title, m.body, m.tags_json, m.anchors_json, \
     m.source_refs_json, m.created_by, m.orchestrator, m.session_id, \
-    m.worktree_branch, m.confirm_count, m.usefulness_hits, m.valid_from, \
+    m.worktree_branch, m.confirm_count, m.valid_from, \
     m.valid_to, m.ingested_at, m.superseded_at, m.md_rel_path, m.entry_blake3, \
     m.wikilinks_json, m.source_system, m.worktree_head_sha, m.supersedes_id, \
     m.superseded_by_id, m.confirmed_sessions_json, m.ttl_seconds, m.verified_at";
@@ -327,18 +355,20 @@ const UPSERT_MEMORY_SQL: &str = "\
         id, scope, project_id, repo_slug, lane, kind, trust_tier, status,
         freshness, title, body, tags_json, anchors_json, source_refs_json,
         created_by, orchestrator, session_id, worktree_branch, confirm_count,
-        usefulness_hits, valid_from, valid_to, ingested_at, superseded_at,
+        valid_from, valid_to, ingested_at, superseded_at,
         md_rel_path, entry_blake3, wikilinks_json, source_system,
         worktree_head_sha, supersedes_id, superseded_by_id,
-        confirmed_sessions_json, ttl_seconds, verified_at
+        confirmed_sessions_json, ttl_seconds, verified_at,
+        tags_text, anchors_text, fts_expanded
     ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
         ?9, ?10, ?11, ?12, ?13, ?14,
         ?15, ?16, ?17, ?18, ?19,
-        0, ?20, ?21, ?22, ?23,
+        ?20, ?21, ?22, ?23,
         ?24, ?25, ?26, ?27,
         ?28, ?29, ?30,
-        ?31, ?32, ?33
+        ?31, ?32, ?33,
+        ?34, ?35, ?36
     )
     ON CONFLICT(id) DO UPDATE SET
         scope                   = excluded.scope,
@@ -372,7 +402,10 @@ const UPSERT_MEMORY_SQL: &str = "\
         superseded_by_id        = excluded.superseded_by_id,
         confirmed_sessions_json = excluded.confirmed_sessions_json,
         ttl_seconds             = excluded.ttl_seconds,
-        verified_at             = excluded.verified_at";
+        verified_at             = excluded.verified_at,
+        tags_text               = excluded.tags_text,
+        anchors_text            = excluded.anchors_text,
+        fts_expanded            = excluded.fts_expanded";
 
 impl IndexDb {
     /// Opens an existing SQLite index in strict read-only mode (`SQLITE_OPEN_READ_ONLY`,
@@ -440,35 +473,11 @@ impl IndexDb {
             let _ = crate::git::set_file_mode_0600(Path::new(&sidecar));
         }
 
-        let version_ok = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<u32>().ok())
-            == Some(SCHEMA_VERSION);
-        let confirmations_table_ok = version_ok
-            && conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_confirmations'",
-                    [],
-                    |_| Ok(()),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some();
-        let schema_ready = version_ok && confirmations_table_ok;
-
         let mut db = Self {
             conn,
             read_only: false,
         };
-        if !schema_ready {
+        if !db.is_index_schema_current() {
             db.init_schema()?;
         }
         Ok(db)
@@ -484,6 +493,84 @@ impl IndexDb {
         &self.conn
     }
 
+    /// Returns `true` when the SQLite index matches the current vault
+    /// [`SCHEMA_VERSION`] and [`INDEX_SCHEMA_VERSION`] with all required tables
+    /// and FTS5 columns.
+    pub fn is_index_schema_current(&self) -> bool {
+        let version_ok = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u32>().ok())
+            == Some(SCHEMA_VERSION);
+        let index_version_ok = version_ok
+            && self
+                .conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'index_schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(INDEX_SCHEMA_VERSION);
+        let tables_ok = index_version_ok
+            && self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_confirmations'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+        tables_ok
+            && self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info('memories') WHERE name = 'fts_expanded'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
+    /// Returns `true` when the SQLite index is on an older schema version OR
+    /// was upgraded in-place (clearing derived tables) and still requires a
+    /// deterministic full `Vault::rebuild()` from Markdown before incremental
+    /// sync or mutations.
+    pub fn needs_full_rebuild(&self) -> Result<bool> {
+        if !self.is_index_schema_current() {
+            return Ok(true);
+        }
+        Ok(self.get_meta("needs_full_rebuild")?.as_deref() == Some("1"))
+    }
+
+    /// Marks the index as requiring a full rebuild from Markdown (set during
+    /// schema upgrades and at the start of a rebuild for crash safety).
+    pub fn mark_needs_full_rebuild(&mut self) -> Result<()> {
+        self.set_meta("needs_full_rebuild", "1")
+    }
+
+    /// Clears the `needs_full_rebuild` flag in `meta` once a full rebuild from
+    /// Markdown has completed cleanly.
+    pub fn clear_needs_full_rebuild(&mut self) -> Result<()> {
+        self.set_meta("needs_full_rebuild", "0")
+    }
+
     /// Starts a write transaction using `BEGIN IMMEDIATE` (`TransactionBehavior::Immediate`),
     /// avoiding WAL deferred-upgrade `SQLITE_BUSY` failures.
     fn begin_immediate(&mut self) -> Result<Transaction<'_>> {
@@ -492,27 +579,103 @@ impl IndexDb {
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 
-    /// Idempotently creates all tables, indexes, external-content FTS5 virtual
-    /// table, and sync triggers inside a single `BEGIN IMMEDIATE` transaction,
-    /// recording `schema_version = 1` in `meta`.
+    /// Idempotently creates (or upgrades) all tables, indexes, external-content
+    /// FTS5 virtual table, and sync triggers inside a single `BEGIN IMMEDIATE`
+    /// transaction, recording `schema_version` and `index_schema_version` in `meta`.
+    ///
+    /// When an older `.latch/index.sqlite` is opened (`index_schema_version`
+    /// missing or outdated), derived tables (`memories_fts`, sync triggers,
+    /// `memories`, `vault_files`) are dropped and recreated cleanly while
+    /// preserving `audit_ledger`, `evidence_refs`, `harness_state`, `hook_dedup`,
+    /// `lineage_edges`, and `entry_confirmations`, and `needs_full_rebuild = '1'`
+    /// is recorded so the next vault operation runs a full `Vault::rebuild()`
+    /// instead of misclassifying existing Markdown entries as human edits.
     pub fn init_schema(&mut self) -> Result<()> {
         let tx = self.begin_immediate()?;
+        let had_prior_tables = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('memories', 'vault_files', 'meta')",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        let existing_index_version = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'index_schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u32>().ok());
+        let has_fts_expanded = tx
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('memories') WHERE name = 'fts_expanded'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        let needs_recreate = existing_index_version != Some(INDEX_SCHEMA_VERSION)
+            || (had_prior_tables && !has_fts_expanded);
+        if needs_recreate {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS memories_ai;
+                 DROP TRIGGER IF EXISTS memories_ad;
+                 DROP TRIGGER IF EXISTS memories_au;
+                 DROP TABLE IF EXISTS memories_fts;
+                 DROP TABLE IF EXISTS memories;
+                 DROP TABLE IF EXISTS vault_files;",
+            )?;
+        }
         tx.execute_batch(SCHEMA_SQL)?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             [SCHEMA_VERSION.to_string()],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('index_schema_version', ?1)",
+            [INDEX_SCHEMA_VERSION.to_string()],
+        )?;
+        if had_prior_tables && needs_recreate {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('needs_full_rebuild', '1')",
+                [],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('needs_full_rebuild', '0')",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    /// Reads the recorded `schema_version` from `meta`.
+    /// Reads the recorded vault `schema_version` from `meta`.
     pub fn schema_version(&self) -> Result<u32> {
         let raw = self.get_meta("schema_version")?.ok_or_else(|| {
             MemolatchError::Config("missing schema_version in SQLite meta table".to_string())
         })?;
         raw.parse::<u32>()
             .map_err(|err| MemolatchError::Config(format!("invalid schema_version '{raw}': {err}")))
+    }
+
+    /// Reads the recorded SQLite `index_schema_version` from `meta`, falling
+    /// back to `schema_version` for pre-v2 indexes.
+    pub fn index_schema_version(&self) -> Result<u32> {
+        if let Some(raw) = self.get_meta("index_schema_version")? {
+            return raw.parse::<u32>().map_err(|err| {
+                MemolatchError::Config(format!("invalid index_schema_version '{raw}': {err}"))
+            });
+        }
+        self.schema_version()
     }
 
     /// Fetches a metadata value by key from `meta`.
@@ -790,21 +953,20 @@ impl IndexDb {
         }
     }
 
-    /// Returns `(confirm_count, usefulness_hits)` for a memory entry if it exists.
-    pub fn get_memory_metrics(&self, id: &str) -> Result<Option<(u64, u64)>> {
-        let metrics = self
+    /// Returns `confirm_count` for a memory entry if it exists.
+    pub fn get_confirm_count(&self, id: &str) -> Result<Option<u64>> {
+        let count = self
             .conn
             .query_row(
-                "SELECT confirm_count, usefulness_hits FROM memories WHERE id = ?1",
+                "SELECT confirm_count FROM memories WHERE id = ?1",
                 [id],
                 |row| {
                     let c: i64 = row.get(0)?;
-                    let u: i64 = row.get(1)?;
-                    Ok((u64::try_from(c).unwrap_or(0), u64::try_from(u).unwrap_or(0)))
+                    Ok(u64::try_from(c).unwrap_or(0))
                 },
             )
             .optional()?;
-        Ok(metrics)
+        Ok(count)
     }
 
     /// Lists all `active` memories matching the optional `scope` and `project_id`,
@@ -1041,29 +1203,6 @@ impl IndexDb {
         }
         tx.commit()?;
         Ok((distinct_count, was_new, promote))
-    }
-
-    /// Increments `usefulness_hits` for a memory entry and returns the new count.
-    pub fn increment_usefulness(&mut self, id: &str) -> Result<u64> {
-        let tx = self.begin_immediate()?;
-        let affected = tx.execute(
-            "UPDATE memories
-             SET usefulness_hits = usefulness_hits + 1
-             WHERE id = ?1",
-            [id],
-        )?;
-        if affected == 0 {
-            return Err(MemolatchError::NotFound(format!(
-                "memory entry '{id}' not found"
-            )));
-        }
-        let hits: i64 = tx.query_row(
-            "SELECT usefulness_hits FROM memories WHERE id = ?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        tx.commit()?;
-        Ok(u64::try_from(hits).unwrap_or(0))
     }
 
     /// Atomically applies a full [`VaultMutation`] (lineage cycle checks +
@@ -1318,16 +1457,42 @@ impl IndexDb {
     // -------------------------------------------------------------------------
 
     /// Performs read-only multi-signal FTS5 BM25 recall with safe query escaping,
-    /// weighted `bm25(memories_fts, 10.0, 5.0, 2.0, 1.0)`, scope/lane/freshness/
-    /// usefulness weighting, and empty-query top-active fallback.
+    /// weighted `bm25(memories_fts, 10.0, 5.0, 2.0, 1.0)`, scope/lane/freshness
+    /// weighting, stopword-filtered `OR` fallback, and empty-query top-active fallback.
     pub fn search_fts(&self, query: &RecallQuery) -> Result<Vec<RecallHit>> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        if query.query.trim().is_empty() {
+            return self.search_empty_fallback(query);
+        }
+
+        let hits = self.search_fts_mode(query, FtsQueryMode::And)?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+
+        self.search_fts_mode(query, FtsQueryMode::Or)
+    }
+
+    /// Executes a single FTS5 search pass using either strict `AND` matching or
+    /// stopword-filtered `OR` fallback matching.
+    pub(crate) fn search_fts_mode(
+        &self,
+        query: &RecallQuery,
+        mode: FtsQueryMode,
+    ) -> Result<Vec<RecallHit>> {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
 
         let trimmed = query.query.trim();
         if trimmed.is_empty() {
-            return self.search_empty_fallback(query);
+            return match mode {
+                FtsQueryMode::And => self.search_empty_fallback(query),
+                FtsQueryMode::Or => Ok(Vec::new()),
+            };
         }
 
         let tokens = extract_fts_tokens(trimmed);
@@ -1336,23 +1501,33 @@ impl IndexDb {
             return Ok(Vec::new());
         }
 
-        let and_expr = format_fts_expr(&tokens, " AND ");
-        let hits = self.run_fts_query(query, &and_expr)?;
-        if !hits.is_empty() || tokens.len() == 1 {
-            return Ok(hits);
+        match mode {
+            FtsQueryMode::And => {
+                let and_expr = format_fts_expr(&tokens, " AND ");
+                self.run_fts_query(query, &and_expr)
+            }
+            FtsQueryMode::Or => {
+                if tokens.len() <= 1 {
+                    return Ok(Vec::new());
+                }
+                let or_tokens: Vec<String> = tokens
+                    .into_iter()
+                    .filter(|t| !is_fts_or_stopword(t))
+                    .collect();
+                if or_tokens.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let or_expr = format_fts_expr(&or_tokens, " OR ");
+                self.run_fts_query(query, &or_expr)
+            }
         }
-
-        // Multi-term fallback to OR when strict AND yields zero hits; BM25 still
-        // ranks documents matching more terms highest.
-        let or_expr = format_fts_expr(&tokens, " OR ");
-        self.run_fts_query(query, &or_expr)
     }
 
     fn run_fts_query(&self, query: &RecallQuery, fts_expr: &str) -> Result<Vec<RecallHit>> {
         let capped_limit = query.limit.min(MAX_RECALL_LIMIT);
         let mut sql = format!(
             "SELECT {MEMORY_SELECT_COLS},
-                    bm25(memories_fts, 10.0, 5.0, 2.0, 1.0) AS rank_bm25,
+                    bm25(memories_fts, 10.0, 5.0, 2.0, 1.5, 1.0) AS rank_bm25,
                     snippet(memories_fts, 2, '[', ']', '...', 16) AS body_snippet
              FROM memories_fts
              JOIN memories m ON m.rowid = memories_fts.rowid
@@ -1368,16 +1543,15 @@ impl IndexDb {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
             let entry_res = row_to_memory_entry(row)?;
-            let usefulness_hits: i64 = row.get(19)?;
-            let bm25_raw: f64 = row.get(34)?;
-            let snippet_raw: Option<String> = row.get(35)?;
-            Ok((entry_res, usefulness_hits, bm25_raw, snippet_raw))
+            let bm25_raw: f64 = row.get(33)?;
+            let snippet_raw: Option<String> = row.get(34)?;
+            Ok((entry_res, bm25_raw, snippet_raw))
         })?;
 
         let now_ms = crate::time::now_utc_ms();
         let mut scored: Vec<RecallHit> = Vec::new();
         for row in rows {
-            let (entry_res, usefulness_hits, bm25_raw, snippet_raw) = row?;
+            let (entry_res, bm25_raw, snippet_raw) = row?;
             let entry = entry_res?;
             let (effective_freshness, freshness_note) = effective_freshness_for_ttl(&entry, now_ms);
             let bm25_pos = (-bm25_raw).max(0.0) + 1.0;
@@ -1385,10 +1559,11 @@ impl IndexDb {
                 bm25_pos,
                 &entry,
                 effective_freshness,
-                u64::try_from(usefulness_hits).unwrap_or(0),
                 query.project_id.as_deref(),
             );
-            let snippet = snippet_raw.filter(|s| !s.trim().is_empty());
+            let snippet = snippet_raw
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| build_body_excerpt(&entry.body, 160));
             scored.push(RecallHit {
                 entry,
                 effective_freshness,
@@ -1413,23 +1588,17 @@ impl IndexDb {
         params.push(SqlValue::Integer(fetch_limit));
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-            let entry_res = row_to_memory_entry(row)?;
-            let usefulness_hits: i64 = row.get(19)?;
-            Ok((entry_res, usefulness_hits))
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), row_to_memory_entry)?;
 
         let now_ms = crate::time::now_utc_ms();
         let mut scored: Vec<RecallHit> = Vec::new();
         for row in rows {
-            let (entry_res, usefulness_hits) = row?;
-            let entry = entry_res?;
+            let entry = row??;
             let (effective_freshness, freshness_note) = effective_freshness_for_ttl(&entry, now_ms);
             let score = compute_recall_score(
                 1.0,
                 &entry,
                 effective_freshness,
-                u64::try_from(usefulness_hits).unwrap_or(0),
                 query.project_id.as_deref(),
             );
             scored.push(RecallHit {
@@ -1864,6 +2033,10 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
     } else {
         None
     };
+    let tags_text = build_tags_text(&entry.tags);
+    let anchors_text = build_anchors_text(&entry.anchors);
+    let fts_expanded =
+        collect_code_subtokens_for_fts(&[&entry.title, &tags_text, &entry.body, &anchors_text]);
 
     stmt.execute(rusqlite::params![
         entry.id,
@@ -1899,6 +2072,9 @@ fn execute_upsert_memory(stmt: &mut rusqlite::Statement<'_>, entry: &MemoryEntry
         confirmed_sessions_json,
         ttl_seconds,
         entry.verified_at,
+        tags_text,
+        anchors_text,
+        fts_expanded,
     ])?;
     Ok(())
 }
@@ -2049,21 +2225,21 @@ fn row_to_memory_entry(row: &Row<'_>) -> rusqlite::Result<Result<MemoryEntry>> {
     let orchestrator: Option<String> = row.get(15)?;
     let session_id: Option<String> = row.get(16)?;
     let worktree_branch: Option<String> = row.get(17)?;
-    // 18 = confirm_count, 19 = usefulness_hits
-    let valid_from: String = row.get(20)?;
-    let valid_to: Option<String> = row.get(21)?;
-    let ingested_at: String = row.get(22)?;
-    // 23 = superseded_at
-    let md_rel_path: String = row.get(24)?;
-    let entry_blake3: String = row.get(25)?;
-    let wikilinks_json: String = row.get(26)?;
-    let source_system_str: String = row.get(27)?;
-    let worktree_head_sha: Option<String> = row.get(28)?;
-    let supersedes_id: Option<String> = row.get(29)?;
-    let superseded_by_id: Option<String> = row.get(30)?;
-    let confirmed_sessions_json: String = row.get(31)?;
-    let ttl_seconds_i64: Option<i64> = row.get(32)?;
-    let verified_at: Option<String> = row.get(33)?;
+    // 18 = confirm_count
+    let valid_from: String = row.get(19)?;
+    let valid_to: Option<String> = row.get(20)?;
+    let ingested_at: String = row.get(21)?;
+    // 22 = superseded_at
+    let md_rel_path: String = row.get(23)?;
+    let entry_blake3: String = row.get(24)?;
+    let wikilinks_json: String = row.get(25)?;
+    let source_system_str: String = row.get(26)?;
+    let worktree_head_sha: Option<String> = row.get(27)?;
+    let supersedes_id: Option<String> = row.get(28)?;
+    let superseded_by_id: Option<String> = row.get(29)?;
+    let confirmed_sessions_json: String = row.get(30)?;
+    let ttl_seconds_i64: Option<i64> = row.get(31)?;
+    let verified_at: Option<String> = row.get(32)?;
 
     let parsed = (|| -> Result<MemoryEntry> {
         let tags: Vec<String> = serde_json::from_str(&tags_json)?;
@@ -2312,23 +2488,236 @@ fn effective_freshness_for_ttl(entry: &MemoryEntry, now_ms: i64) -> (Freshness, 
     (entry.freshness, None)
 }
 
+/// Deterministically expands code identifiers and file paths into searchable
+/// sub-tokens for FTS5 while preserving the original text (including exact
+/// compound tokens such as `src/auth/jwt.ts`, `SQLITE_BUSY`, `cargo-deny`,
+/// `Vault::save`, `VaultMutation`, `handleHook`, and `HTTPSClient`).
+///
+/// Appends unique lowercased sub-tokens in deterministic encounter order split
+/// across leading/trailing punctuation, path (`/`) and namespace (`:`)
+/// boundaries (preserving basenames such as `jwt.ts`), dot (`.`), hyphen (`-`),
+/// underscore (`_`), and `camelCase`/`PascalCase`/acronym boundaries.
+pub fn expand_code_tokens_for_fts(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let extra = collect_code_subtokens_for_fts(&[text]);
+    if extra.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 1 + extra.len());
+    out.push_str(text);
+    out.push(' ');
+    out.push_str(&extra);
+    out
+}
+
+/// Extracts only newly derived code sub-tokens across `texts` (omitting raw
+/// tokens already present verbatim in `texts`) for the dedicated `fts_expanded`
+/// FTS5 column so `snippet()` over real `body` never displays synthetic tails.
+fn collect_code_subtokens_for_fts(texts: &[&str]) -> String {
+    let mut raw_tokens: Vec<&str> = Vec::new();
+    for text in texts {
+        if !text.is_empty() {
+            raw_tokens.extend(scan_raw_code_tokens(text));
+        }
+    }
+    if raw_tokens.is_empty() {
+        return String::new();
+    }
+
+    // Seed `seen` with lowercased raw tokens already present verbatim so only
+    // genuinely new sub-tokens are placed into `fts_expanded`.
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_tokens.len() * 2);
+    for tok in &raw_tokens {
+        seen.insert(tok.to_lowercase());
+    }
+
+    let mut extra: Vec<String> = Vec::new();
+    let mut push_sub = |candidate: &str| {
+        let cleaned = trim_fts_query_token(candidate);
+        if cleaned.is_empty() || !cleaned.chars().any(char::is_alphanumeric) {
+            return;
+        }
+        let lowered = cleaned.to_lowercase();
+        if seen.insert(lowered.clone()) {
+            extra.push(lowered);
+        }
+    };
+
+    for raw_tok in &raw_tokens {
+        let trimmed = trim_fts_query_token(raw_tok);
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 1. Trimmed compound form (e.g., `./src/auth.rs` -> `src/auth.rs`, `--max-tokens` -> `max-tokens`).
+        push_sub(trimmed);
+
+        // 2. Path segments split on `/` (e.g., `src/auth/jwt.ts` -> `src`, `auth`, `jwt.ts`).
+        for slash_seg in trimmed.split('/') {
+            if slash_seg.is_empty() {
+                continue;
+            }
+            push_sub(slash_seg);
+
+            // 3. Namespace segments split on `:` (e.g., `Vault::save` -> `vault`, `save`).
+            for colon_seg in slash_seg.split(':') {
+                if colon_seg.is_empty() {
+                    continue;
+                }
+                push_sub(colon_seg);
+
+                // 4. Dot segments split on `.` (e.g., `jwt.ts` -> `jwt`, `ts`).
+                for dot_seg in colon_seg.split('.') {
+                    if dot_seg.is_empty() {
+                        continue;
+                    }
+                    push_sub(dot_seg);
+
+                    // 5. Hyphen/underscore segments (`SQLITE_BUSY` -> `sqlite`, `busy`; `cargo-deny` -> `cargo`, `deny`).
+                    for sep_seg in dot_seg.split(['-', '_']) {
+                        if sep_seg.is_empty() {
+                            continue;
+                        }
+                        push_sub(sep_seg);
+
+                        // 6. camelCase / PascalCase / acronym splits on original-case segment.
+                        let parts = split_camel_case_parts(sep_seg);
+                        if parts.len() > 1 {
+                            for part in parts {
+                                push_sub(part);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    extra.join(" ")
+}
+
+fn scan_raw_code_tokens(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        let is_tok_char = ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':');
+        if is_tok_char {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            out.push(&text[s..idx]);
+        }
+    }
+    if let Some(s) = start {
+        out.push(&text[s..]);
+    }
+    out
+}
+
+fn split_camel_case_parts(segment: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = segment.char_indices().collect();
+    if chars.len() <= 1 {
+        return vec![segment];
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start_byte = 0usize;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1].1;
+        let (curr_byte, curr) = chars[i];
+        let next = chars.get(i + 1).map(|&(_, c)| c);
+        let boundary = ((prev.is_lowercase() || prev.is_ascii_digit()) && curr.is_uppercase())
+            || (prev.is_uppercase() && curr.is_uppercase() && next.is_some_and(char::is_lowercase));
+        if boundary && curr_byte > start_byte {
+            parts.push(&segment[start_byte..curr_byte]);
+            start_byte = curr_byte;
+        }
+    }
+    if start_byte < segment.len() {
+        parts.push(&segment[start_byte..]);
+    }
+    parts
+}
+
+fn build_tags_text(tags: &[String]) -> String {
+    tags.iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Builds clean FTS5 anchor text from anchor paths/symbols only (omitting JSON
+/// field names like `"kind"`, `"file"`, `"path"`, `"blake3"`, `"commit"` and
+/// raw 64-char hex digests).
+fn build_anchors_text(anchors: &[FileAnchor]) -> String {
+    anchors
+        .iter()
+        .map(|a| a.path.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Builds a clean single-line truncated excerpt of real `body` text used as a
+/// snippet fallback when the FTS5 match occurred outside the `body` column.
+fn build_body_excerpt(body: &str, max_bytes: usize) -> Option<String> {
+    let single = body.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}...", &trimmed[..end]))
+}
+
+/// Trims leading `./`, `/`, `-`, and `:` (preserving leading `.` on dotfiles
+/// such as `.env` or `.latch/config.toml`) alongside trailing `.` and `:`.
+fn trim_fts_query_token(mut s: &str) -> &str {
+    loop {
+        let next = if let Some(rest) = s.strip_prefix("./") {
+            rest
+        } else {
+            s.trim_start_matches(['/', '-', ':'])
+        };
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    s.trim_end_matches(['.', ':'])
+}
+
+fn is_fts_or_stopword(token: &str) -> bool {
+    let lowered = token.to_ascii_lowercase();
+    FTS_OR_STOPWORDS.contains(&lowered.as_str())
+}
+
 /// Extracts FTS5-safe tokens compatible with `porter unicode61 tokenchars '-_./:'`.
 ///
-/// Strips non-token punctuation (`"`, `+`, `*`, `(`, `)`, `^`, etc.) and drops
-/// purely non-alphanumeric separator runs so arbitrary user/code inputs never
-/// cause an FTS5 syntax error.
+/// Trims leading `./`, `/`, `--`, `-`, `:` and trailing `.`, `:`, strips
+/// non-token punctuation (`"`, `+`, `*`, `(`, `)`, `^`, etc.), and drops purely
+/// non-alphanumeric separator runs so arbitrary user/code inputs never cause an
+/// FTS5 syntax error.
 fn extract_fts_tokens(raw: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut current = String::new();
 
     let flush = |buf: &mut String, out: &mut Vec<String>, seen_set: &mut HashSet<String>| {
-        let trimmed = buf.trim_end_matches(['.', ':']);
+        let trimmed = trim_fts_query_token(buf);
         if !trimmed.is_empty()
             && trimmed.chars().any(char::is_alphanumeric)
             && out.len() < MAX_FTS_TOKENS
         {
-            let lowered = trimmed.to_ascii_lowercase();
+            let lowered = trimmed.to_lowercase();
             if seen_set.insert(lowered) {
                 out.push(trimmed.to_string());
             }
@@ -2372,14 +2761,14 @@ fn format_fts_expr(tokens: &[String], joiner: &str) -> String {
     expr
 }
 
-fn compute_recall_score(
-    base_bm25: f64,
-    entry: &MemoryEntry,
+/// Deterministic trust-lane and freshness multiplier shared between SQLite
+/// scoring and read-time worktree freshness overlays.
+pub(crate) const fn lane_freshness_weight(
+    lane: Lane,
+    trust_tier: TrustTier,
     effective_freshness: Freshness,
-    usefulness_hits: u64,
-    active_project_id: Option<&str>,
 ) -> f64 {
-    let lane_freshness_weight = match (entry.lane, entry.trust_tier, effective_freshness) {
+    match (lane, trust_tier, effective_freshness) {
         (Lane::B, _, Freshness::Fresh) => 1.25,
         (Lane::B, _, Freshness::Stale) => 0.90,
         (Lane::B, _, Freshness::Expired) => 0.50,
@@ -2392,7 +2781,16 @@ fn compute_recall_score(
         (Lane::C, _, Freshness::Fresh) => 0.80,
         (Lane::C, _, Freshness::Stale) => 0.55,
         (Lane::C, _, Freshness::Expired) => 0.30,
-    };
+    }
+}
+
+fn compute_recall_score(
+    base_bm25: f64,
+    entry: &MemoryEntry,
+    effective_freshness: Freshness,
+    active_project_id: Option<&str>,
+) -> f64 {
+    let lfw = lane_freshness_weight(entry.lane, entry.trust_tier, effective_freshness);
 
     let status_weight = match entry.status {
         EntryStatus::Active => 1.0,
@@ -2404,10 +2802,7 @@ fn compute_recall_score(
         _ => 1.0,
     };
 
-    let capped_hits = u32::try_from(usefulness_hits.min(20)).unwrap_or(20);
-    let usefulness_weight = 1.0 + 0.05 * f64::from(capped_hits).ln_1p();
-
-    base_bm25 * lane_freshness_weight * status_weight * scope_weight * usefulness_weight
+    base_bm25 * lfw * status_weight * scope_weight
 }
 
 fn sort_and_truncate_hits(hits: &mut Vec<RecallHit>, limit: usize) {

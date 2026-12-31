@@ -1008,3 +1008,237 @@ fn lazy_bootstrap_works_without_init_for_everyday_commands() {
         "invalid save arguments must not bootstrap a vault directory"
     );
 }
+
+fn snapshot_tree(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut entries = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if let Ok(rel) = path.strip_prefix(root) {
+                entries.push(rel.to_path_buf());
+            }
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
+#[test]
+fn init_and_connect_dry_run_preview_without_writing_any_files() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = tmp.path().join("dry-run-vault");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let home_before = snapshot_tree(&home);
+    assert!(!vault.exists());
+
+    // 1. `memolatch init --dry-run --json` previews vault, skills, harnesses, and config files
+    //    without creating the vault or touching $HOME.
+    let init_plan =
+        run_json(memolatch_cmd(&home, &vault, &repo).args(["init", "--dry-run", "--json"]));
+    assert_eq!(
+        Path::new(init_plan["vault_root"].as_str().unwrap()),
+        vault.as_path()
+    );
+    assert_eq!(init_plan["vault_would_create"], true);
+
+    let skill_targets: Vec<&str> = init_plan["skill_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        skill_targets.iter().any(|p| {
+            let path = Path::new(p);
+            path == home
+                .join(".agents")
+                .join("skills")
+                .join("memolatch")
+                .join("SKILL.md")
+        }),
+        "expected canonical universal skill target in {skill_targets:?}"
+    );
+    assert!(
+        skill_targets.iter().any(|p| {
+            let path = Path::new(p);
+            path == home
+                .join(".claude")
+                .join("skills")
+                .join("memolatch")
+                .join("SKILL.md")
+        }),
+        "expected Claude skill target in {skill_targets:?}"
+    );
+
+    let planned_harnesses: Vec<&str> = init_plan["planned_harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        planned_harnesses.contains(&"claude-code"),
+        "expected claude-code in {planned_harnesses:?}"
+    );
+    assert!(
+        planned_harnesses.contains(&"codex"),
+        "expected codex in {planned_harnesses:?}"
+    );
+
+    let planned_files: Vec<&str> = init_plan["planned_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        planned_files.iter().any(|p| p.ends_with("CLAUDE.md")),
+        "expected CLAUDE.md in planned_files: {planned_files:?}"
+    );
+    assert!(
+        planned_files.iter().any(|p| p.ends_with("AGENTS.md")),
+        "expected AGENTS.md in planned_files: {planned_files:?}"
+    );
+
+    assert!(!vault.exists(), "init --dry-run must not create vault dir");
+    assert_eq!(
+        snapshot_tree(&home),
+        home_before,
+        "init --dry-run must leave $HOME completely untouched"
+    );
+
+    // 2. `memolatch init --no-connect --dry-run --json` skips all harnesses (no `generic` sentinel)
+    //    and plans only the canonical universal skill copy with zero disk writes.
+    let no_connect_plan = run_json(memolatch_cmd(&home, &vault, &repo).args([
+        "init",
+        "--no-connect",
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(
+        Path::new(no_connect_plan["vault_root"].as_str().unwrap()),
+        vault.as_path()
+    );
+    assert_eq!(no_connect_plan["vault_would_create"], true);
+    assert!(
+        no_connect_plan["planned_harnesses"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "init --no-connect --dry-run must emit empty planned_harnesses (no Generic sentinel): {no_connect_plan}"
+    );
+    assert!(
+        no_connect_plan["planned_files"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "init --no-connect --dry-run must not plan harness config patches: {no_connect_plan}"
+    );
+    let no_connect_skills: Vec<&str> = no_connect_plan["skill_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        no_connect_skills.len(),
+        1,
+        "init --no-connect --dry-run should list only the canonical universal skill: {no_connect_skills:?}"
+    );
+    assert_eq!(
+        Path::new(no_connect_skills[0]),
+        home.join(".agents")
+            .join("skills")
+            .join("memolatch")
+            .join("SKILL.md")
+    );
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["init", "--no-connect", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "auto-connect skipped (--no-connect)",
+        ))
+        .stdout(predicate::str::contains("SKILL.md"));
+    assert!(!vault.exists());
+    assert_eq!(snapshot_tree(&home), home_before);
+
+    // 3. `memolatch connect all --dry-run` (human-readable) exits 0 and writes 0 files.
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["connect", "all", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("MemoLatch dry run"))
+        .stdout(predicate::str::contains("would create"))
+        .stdout(predicate::str::contains("claude-code"))
+        .stdout(predicate::str::contains("codex"))
+        .stdout(predicate::str::contains("SKILL.md"));
+    assert!(
+        !vault.exists(),
+        "connect all --dry-run must not lazily bootstrap vault"
+    );
+    assert_eq!(
+        snapshot_tree(&home),
+        home_before,
+        "connect all --dry-run must leave $HOME completely untouched"
+    );
+
+    // 4. `memolatch connect codex --config-dir <alt> --dry-run --json` honors --config-dir cleanly.
+    let alt_codex = tmp.path().join("alt-codex-profile");
+    fs::create_dir_all(&alt_codex).unwrap();
+    let alt_before = snapshot_tree(&alt_codex);
+
+    let connect_plan = run_json(memolatch_cmd(&home, &vault, &repo).args([
+        "connect",
+        "codex",
+        "--config-dir",
+        alt_codex.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ]));
+    assert_eq!(connect_plan["vault_would_create"], true);
+    let alt_files: Vec<&str> = connect_plan["planned_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        alt_files
+            .iter()
+            .any(|p| Path::new(p) == alt_codex.join("AGENTS.md")),
+        "expected alt_codex/AGENTS.md in planned_files: {alt_files:?}"
+    );
+    assert!(!vault.exists());
+    assert_eq!(snapshot_tree(&alt_codex), alt_before);
+    assert_eq!(snapshot_tree(&home), home_before);
+
+    // 5. Once initialized, `init --dry-run --json` reports `vault_would_create == false`
+    //    while still leaving harness config dirs untouched.
+    memolatch_cmd(&home, &vault, &repo)
+        .args(["init", "--no-connect"])
+        .assert()
+        .success();
+    let home_after_no_connect = snapshot_tree(&home);
+
+    let existing_plan =
+        run_json(memolatch_cmd(&home, &vault, &repo).args(["init", "--dry-run", "--json"]));
+    assert_eq!(existing_plan["vault_would_create"], false);
+    assert_eq!(
+        snapshot_tree(&home),
+        home_after_no_connect,
+        "init --dry-run on existing vault must not mutate harness configs"
+    );
+}

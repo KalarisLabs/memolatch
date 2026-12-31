@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use memolatch_core::harness::{
-    ANTIGRAVITY_HOOK_NAMESPACE, GLOBAL_RULES_BLOCK, KALKI_RULE_ID, MAX_RULES_BLOCK_TOKENS, OsEnv,
-    RULES_END_MARKER, RULES_START_MARKER, auto_adopt_new_harnesses,
+    ANTIGRAVITY_HOOK_NAMESPACE, DryRunPlan, GLOBAL_RULES_BLOCK, KALKI_RULE_ID,
+    MAX_RULES_BLOCK_TOKENS, OsEnv, RULES_END_MARKER, RULES_START_MARKER, auto_adopt_new_harnesses,
     check_coexistence_and_harnesses, connect_harnesses, detect_installed_harnesses,
     extract_command_executable, format_hook_command, format_hook_command_for_os,
-    is_memolatch_hook_command, load_managed_manifest, save_managed_manifest, uninstall_managed,
+    is_memolatch_hook_command, load_managed_manifest, preview_wiring, save_managed_manifest,
+    uninstall_managed,
 };
 use memolatch_core::markdown::estimate_tokens;
 use memolatch_core::{
@@ -372,9 +373,9 @@ commands = ["sudo"]
         claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         "echo user-pre-tool"
     );
-    assert_eq!(
-        claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
-        10
+    assert!(
+        claude["hooks"].get("UserPromptSubmit").is_none(),
+        "Claude Code must not wire dead UserPromptSubmit hook"
     );
     assert_eq!(claude["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 10);
     assert_eq!(claude["hooks"]["Stop"][0]["hooks"][0]["timeout"], 60);
@@ -386,6 +387,10 @@ commands = ["sudo"]
 
     // Verify Codex hooks + [features] codex_hooks = true + preserved user keys
     let codex_hooks = read_json(&home.join(".codex/hooks.json"));
+    assert!(
+        codex_hooks["hooks"].get("UserPromptSubmit").is_none(),
+        "Codex must not wire dead UserPromptSubmit hook"
+    );
     let codex_stop = codex_hooks["hooks"]["Stop"].as_array().unwrap();
     assert_eq!(codex_stop.len(), 2);
     assert_eq!(codex_stop[0]["hooks"][0]["command"], "echo user-codex-stop");
@@ -400,7 +405,7 @@ commands = ["sudo"]
     assert!(codex_agents.contains("# Codex Global Rules"));
     assert!(codex_agents.contains(RULES_START_MARKER));
 
-    // Verify Antigravity named top-level hooks.json + skills.json + GEMINI.md
+    // Verify Antigravity named top-level hooks.json + skills.json + GEMINI.md (PreInvocation stays wired!)
     let agy_hooks = read_json(&home.join(".gemini/config/hooks.json"));
     assert_eq!(
         agy_hooks["user-bundle"]["PreInvocation"][0]["hooks"][0]["command"],
@@ -420,11 +425,11 @@ commands = ["sudo"]
                 == Some(env.canonical_agents_skills_dir().to_string_lossy().as_ref()))
     );
 
-    // Verify Cursor flat hooks + version: 1 + preserved user hook
+    // Verify Cursor flat hooks + version: 1 + postToolUse + preserved user beforeSubmitPrompt (no dead MemoLatch entry)
     let cursor = read_json(&home.join(".cursor/hooks.json"));
     assert_eq!(cursor["version"], 1);
     let cursor_prompt = cursor["hooks"]["beforeSubmitPrompt"].as_array().unwrap();
-    assert_eq!(cursor_prompt.len(), 2);
+    assert_eq!(cursor_prompt.len(), 1);
     assert_eq!(cursor_prompt[0]["command"], "echo cursor-user-prompt");
     assert!(
         cursor["hooks"]["sessionStart"][0]["command"]
@@ -432,6 +437,13 @@ commands = ["sudo"]
             .unwrap()
             .contains("hook session-start --harness cursor")
     );
+    assert!(
+        cursor["hooks"]["postToolUse"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook post-tool --harness cursor")
+    );
+    assert_eq!(cursor["hooks"]["postToolUse"][0]["timeout"], 10);
     assert!(
         cursor["hooks"]["preCompact"][0]["command"]
             .as_str()
@@ -454,16 +466,16 @@ commands = ["sudo"]
     let grok_rules = fs::read_to_string(home.join(".grok/rules/memolatch.md")).unwrap();
     assert!(grok_rules.contains(RULES_START_MARKER));
 
-    // Verify Qwen Code MILLISECOND timeouts (30000, 10000, 60000 ms) + preserved user hook
+    // Verify Qwen Code MILLISECOND timeouts (30000, 10000, 60000 ms) + preserved user hook + no dead UserPromptSubmit
     let qwen = read_json(&home.join(".qwen/settings.json"));
     assert_eq!(qwen["theme"], "dark");
     let qwen_start = qwen["hooks"]["SessionStart"].as_array().unwrap();
     assert_eq!(qwen_start.len(), 2);
     assert_eq!(qwen_start[0]["hooks"][0]["command"], "echo qwen-user-start");
     assert_eq!(qwen_start[1]["hooks"][0]["timeout"], 30_000);
-    assert_eq!(
-        qwen["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
-        10_000
+    assert!(
+        qwen["hooks"].get("UserPromptSubmit").is_none(),
+        "Qwen Code must not wire dead UserPromptSubmit hook"
     );
     assert_eq!(
         qwen["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"],
@@ -471,32 +483,60 @@ commands = ["sudo"]
     );
     assert_eq!(qwen["hooks"]["Stop"][0]["hooks"][0]["timeout"], 60_000);
 
-    // Verify Copilot CLI flat sessionStart / userPromptTransformed / agentStop + preserved user hook
-    let copilot = read_json(&home.join(".copilot/hooks.json"));
-    assert_eq!(copilot["version"], 1);
-    let copilot_start = copilot["hooks"]["sessionStart"].as_array().unwrap();
-    assert_eq!(copilot_start.len(), 2);
-    assert_eq!(copilot_start[0]["command"], "echo copilot-user-start");
-    assert!(
-        copilot["hooks"]["userPromptTransformed"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("--harness copilot-cli")
+    // Verify Copilot CLI ~/.copilot/hooks/memolatch.json schema (`type: "command"`, `timeoutSec`)
+    // and that pre-existing user hooks in ~/.copilot/hooks.json are preserved untouched.
+    let copilot_legacy = read_json(&home.join(".copilot/hooks.json"));
+    assert_eq!(
+        copilot_legacy["hooks"]["sessionStart"][0]["command"],
+        "echo copilot-user-start"
     );
-    assert!(
-        copilot["hooks"]["agentStop"][0]["command"]
-            .as_str()
+    assert_eq!(
+        copilot_legacy["hooks"]["sessionStart"]
+            .as_array()
             .unwrap()
-            .contains("--harness copilot-cli")
+            .len(),
+        1
     );
 
-    // Verify Devin CLI & Factory Droid (incl. Notification hook!)
+    let copilot = read_json(&home.join(".copilot/hooks/memolatch.json"));
+    assert_eq!(copilot["version"], 1);
+    assert!(copilot["hooks"].get("userPromptTransformed").is_none());
+    assert!(copilot["hooks"].get("agentStop").is_none());
+    assert_eq!(copilot["hooks"]["sessionStart"][0]["type"], "command");
+    assert_eq!(copilot["hooks"]["sessionStart"][0]["timeoutSec"], 30);
+    assert!(
+        copilot["hooks"]["sessionStart"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook session-start --harness copilot-cli")
+    );
+    assert_eq!(copilot["hooks"]["postToolUse"][0]["type"], "command");
+    assert_eq!(copilot["hooks"]["postToolUse"][0]["timeoutSec"], 10);
+    assert!(
+        copilot["hooks"]["postToolUse"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook post-tool --harness copilot-cli")
+    );
+    assert_eq!(copilot["hooks"]["stop"][0]["type"], "command");
+    assert_eq!(copilot["hooks"]["stop"][0]["timeoutSec"], 60);
+    assert!(
+        copilot["hooks"]["stop"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook stop --harness copilot-cli")
+    );
+
+    // Verify Devin CLI & Factory Droid (incl. Notification hook, zero dead UserPromptSubmit!)
     let devin = read_json(&home.join(".devin/settings.json"));
     assert_eq!(devin["workspace"], "local");
     assert!(devin["hooks"]["SessionStart"].is_array());
+    assert!(devin["hooks"].get("UserPromptSubmit").is_none());
+    assert!(devin["hooks"]["PostToolUse"].is_array());
     assert!(devin["hooks"]["Stop"].is_array());
 
     let factory = read_json(&home.join(".factory/settings.json"));
+    assert!(factory["hooks"].get("UserPromptSubmit").is_none());
     let notify = factory["hooks"]["Notification"].as_array().unwrap();
     assert_eq!(notify.len(), 2);
     assert_eq!(notify[0]["hooks"][0]["command"], "echo droid-notify-user");
@@ -584,6 +624,7 @@ fn idempotent_double_connect_produces_zero_duplicates() {
         HarnessId::Kalki,
         HarnessId::OhMyPi,
         HarnessId::Cline,
+        HarnessId::RooCode,
         HarnessId::Amp,
     ];
 
@@ -598,21 +639,23 @@ fn idempotent_double_connect_produces_zero_duplicates() {
     );
     assert_ne!(second.files_unchanged.len(), 0);
 
-    // Zero duplicate hook entries
+    // Zero duplicate hook entries (and zero dead per-prompt entries)
     let claude = read_json(&home.join(".claude/settings.json"));
-    for event in [
-        "SessionStart",
-        "UserPromptSubmit",
-        "PostToolUse",
-        "Stop",
-        "PreCompact",
-    ] {
+    assert!(claude["hooks"].get("UserPromptSubmit").is_none());
+    for event in ["SessionStart", "PostToolUse", "Stop", "PreCompact"] {
         assert_eq!(claude["hooks"][event].as_array().unwrap().len(), 1);
     }
 
     let cursor = read_json(&home.join(".cursor/hooks.json"));
-    for event in ["sessionStart", "beforeSubmitPrompt", "preCompact", "stop"] {
+    assert!(cursor["hooks"].get("beforeSubmitPrompt").is_none());
+    for event in ["sessionStart", "postToolUse", "preCompact", "stop"] {
         assert_eq!(cursor["hooks"][event].as_array().unwrap().len(), 1);
+    }
+
+    let copilot = read_json(&home.join(".copilot/hooks/memolatch.json"));
+    assert!(copilot["hooks"].get("userPromptTransformed").is_none());
+    for event in ["sessionStart", "postToolUse", "stop"] {
+        assert_eq!(copilot["hooks"][event].as_array().unwrap().len(), 1);
     }
 
     let agy_skills = read_json(&home.join(".gemini/config/skills.json"));
@@ -624,6 +667,7 @@ fn idempotent_double_connect_produces_zero_duplicates() {
         ".codex/AGENTS.md",
         ".gemini/GEMINI.md",
         ".omp/agent/RULES.md",
+        ".roo/rules/memolatch.md",
     ] {
         let content = fs::read_to_string(home.join(rel)).unwrap();
         assert_eq!(
@@ -780,6 +824,7 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
     fs::create_dir_all(home.join(".qwen")).unwrap();
     fs::create_dir_all(home.join(".copilot")).unwrap();
     fs::create_dir_all(home.join(".cline")).unwrap();
+    fs::create_dir_all(home.join(".roo")).unwrap();
     fs::create_dir_all(cfg_root.join("amp")).unwrap();
 
     // Connect TWICE to verify created_by_memolatch is preserved across re-connects!
@@ -808,7 +853,9 @@ fn uninstall_removes_only_memolatch_entries_and_never_deletes_vault() {
     assert!(!home.join(".grok/rules/memolatch.md").exists());
     assert!(!home.join(".cursor/hooks.json").exists());
     assert!(!home.join(".qwen/settings.json").exists());
+    assert!(!home.join(".copilot/hooks/memolatch.json").exists());
     assert!(!home.join(".copilot/hooks.json").exists());
+    assert!(!home.join(".roo/rules/memolatch.md").exists());
     assert!(!home.join("Documents/Cline/Rules/memolatch.md").exists());
 
     // Pre-existing Claude hooks & rules preserved with zero MemoLatch remnants
@@ -1881,4 +1928,643 @@ fn nonexistent_candidate_under_symlinked_allowed_base_is_rejected() {
     env.claude_config_dir = Some(nonexistent_claude);
     let _ = auto_adopt_new_harnesses(&env, &vault, &bin).unwrap();
     assert!(!outside.join("nonexistent-claude").exists());
+}
+
+#[test]
+fn dead_per_prompt_hooks_stripped_on_all_seven_harnesses_and_upgrade_keeps_antigravity_pre_invocation()
+ {
+    // 1. Verify HarnessId::tier() accurately classifies OpenCode and Kalki as Tier 2.
+    assert_eq!(HarnessId::OpenCode.tier(), 2);
+    assert_eq!(HarnessId::Kalki.tier(), 2);
+    assert_eq!(HarnessId::RooCode.tier(), 2);
+    for tier1 in [
+        HarnessId::ClaudeCode,
+        HarnessId::Codex,
+        HarnessId::Antigravity,
+        HarnessId::GrokBuild,
+        HarnessId::Cursor,
+        HarnessId::CopilotCli,
+        HarnessId::Devin,
+        HarnessId::QwenCode,
+        HarnessId::FactoryDroid,
+    ] {
+        assert_eq!(tier1.tier(), 1, "expected {tier1} to be Tier 1");
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    fs::create_dir_all(&vault).unwrap();
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+    let env = OsEnv::for_test(home.clone());
+
+    let legacy_cmd = |harness: HarnessId| -> String {
+        format_hook_command_for_os(&bin, "pre-prompt", harness, cfg!(windows)).unwrap()
+    };
+
+    // Seed legacy MemoLatch per-prompt hooks (plus one foreign user hook in Cursor & Claude)
+    // across all 7 harnesses to verify clean upgrade stripping without clobbering user hooks.
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude").join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "UserPromptSubmit": [
+                    { "hooks": [{ "type": "command", "command": "echo user-claude-prompt", "timeout": 5 }] },
+                    { "hooks": [{ "type": "command", "command": legacy_cmd(HarnessId::ClaudeCode), "timeout": 10 }] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for (rel_dir, file_name, harness) in [
+        (".codex", "hooks.json", HarnessId::Codex),
+        (".qwen", "settings.json", HarnessId::QwenCode),
+        (".devin", "settings.json", HarnessId::Devin),
+        (".factory", "settings.json", HarnessId::FactoryDroid),
+    ] {
+        fs::create_dir_all(home.join(rel_dir)).unwrap();
+        fs::write(
+            home.join(rel_dir).join(file_name),
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "UserPromptSubmit": [
+                        { "hooks": [{ "type": "command", "command": legacy_cmd(harness), "timeout": 10 }] }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::write(
+        home.join(".cursor").join("hooks.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "hooks": {
+                "beforeSubmitPrompt": [
+                    { "command": "echo user-cursor-prompt", "timeout": 5 },
+                    { "command": legacy_cmd(HarnessId::Cursor), "timeout": 10 }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::create_dir_all(home.join(".copilot")).unwrap();
+    fs::write(
+        home.join(".copilot").join("hooks.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "hooks": {
+                "userPromptTransformed": [
+                    { "command": legacy_cmd(HarnessId::CopilotCli), "timeout": 10 }
+                ],
+                "agentStop": [
+                    { "command": format_hook_command_for_os(&bin, "stop", HarnessId::CopilotCli, cfg!(windows)).unwrap(), "timeout": 60 }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+
+    connect_harnesses(&env, &vault, &bin, &[]).unwrap();
+
+    // Claude keeps user's UserPromptSubmit hook, strips MemoLatch's dead entry
+    let claude = read_json(&home.join(".claude").join("settings.json"));
+    let claude_ups = claude["hooks"]["UserPromptSubmit"].as_array().unwrap();
+    assert_eq!(claude_ups.len(), 1);
+    assert_eq!(
+        claude_ups[0]["hooks"][0]["command"],
+        "echo user-claude-prompt"
+    );
+
+    // Codex, Qwen, Devin, Factory Droid have UserPromptSubmit removed completely
+    for (rel_dir, file_name) in [
+        (".codex", "hooks.json"),
+        (".qwen", "settings.json"),
+        (".devin", "settings.json"),
+        (".factory", "settings.json"),
+    ] {
+        let parsed = read_json(&home.join(rel_dir).join(file_name));
+        assert!(
+            parsed["hooks"].get("UserPromptSubmit").is_none(),
+            "expected legacy UserPromptSubmit stripped from {rel_dir}/{file_name}"
+        );
+    }
+
+    // Cursor keeps user's beforeSubmitPrompt hook, strips MemoLatch's dead entry, and wires postToolUse
+    let cursor = read_json(&home.join(".cursor").join("hooks.json"));
+    let cursor_bsp = cursor["hooks"]["beforeSubmitPrompt"].as_array().unwrap();
+    assert_eq!(cursor_bsp.len(), 1);
+    assert_eq!(cursor_bsp[0]["command"], "echo user-cursor-prompt");
+    assert!(cursor["hooks"]["postToolUse"].is_array());
+
+    // Copilot CLI deleted the MemoLatch-only legacy hooks.json and wrote hooks/memolatch.json without userPromptTransformed
+    assert!(!home.join(".copilot").join("hooks.json").exists());
+    let copilot = read_json(&home.join(".copilot").join("hooks").join("memolatch.json"));
+    assert!(copilot["hooks"].get("userPromptTransformed").is_none());
+    assert!(copilot["hooks"].get("agentStop").is_none());
+    assert!(copilot["hooks"]["sessionStart"].is_array());
+    assert!(copilot["hooks"]["postToolUse"].is_array());
+    assert!(copilot["hooks"]["stop"].is_array());
+
+    // Antigravity PreInvocation MUST stay wired!
+    let agy = read_json(&home.join(".gemini").join("config").join("hooks.json"));
+    assert!(
+        agy[ANTIGRAVITY_HOOK_NAMESPACE]["PreInvocation"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("hook pre-invocation --harness antigravity")
+    );
+}
+
+#[test]
+fn copilot_cli_respects_copilot_home_schema_and_cleans_legacy_hooks_on_connect_and_uninstall() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    let custom_copilot = home.join(".copilot-enterprise");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&custom_copilot).unwrap();
+
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+    let mut env = OsEnv::for_test(home.clone());
+    env.copilot_home = Some(custom_copilot.clone());
+
+    // Detection respects $COPILOT_HOME
+    let detected = detect_installed_harnesses(&env);
+    let copilot_det = detected
+        .iter()
+        .find(|d| d.id == HarnessId::CopilotCli)
+        .unwrap();
+    assert_eq!(copilot_det.config_dir, custom_copilot);
+    assert_eq!(copilot_det.detected_via, "$COPILOT_HOME");
+
+    // Pre-seed legacy flat $COPILOT_HOME/hooks.json with BOTH a user hook and legacy MemoLatch hooks
+    let legacy_cmd =
+        format_hook_command_for_os(&bin, "pre-prompt", HarnessId::CopilotCli, cfg!(windows))
+            .unwrap();
+    let legacy_path = custom_copilot.join("hooks.json");
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "hooks": {
+                "sessionStart": [
+                    { "type": "command", "command": "echo keep-copilot-user", "timeoutSec": 5 }
+                ],
+                "userPromptTransformed": [
+                    { "command": legacy_cmd, "timeout": 10 }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    connect_harnesses(&env, &vault, &bin, &[]).unwrap();
+
+    // Must write $COPILOT_HOME/hooks/memolatch.json with Copilot CLI schema (`type: "command"`, `timeoutSec`)
+    // and MUST NOT create default ~/.copilot
+    assert!(!home.join(".copilot").exists());
+    let hooks_path = custom_copilot.join("hooks").join("memolatch.json");
+    let hooks = read_json(&hooks_path);
+    assert_eq!(hooks["version"], 1);
+    assert!(hooks["hooks"].get("userPromptTransformed").is_none());
+    for (event, cli_ev, expected_timeout) in [
+        ("sessionStart", "session-start", 30),
+        ("postToolUse", "post-tool", 10),
+        ("stop", "stop", 60),
+    ] {
+        let entry = &hooks["hooks"][event][0];
+        assert_eq!(entry["type"], "command");
+        assert_eq!(entry["timeoutSec"], expected_timeout);
+        assert!(entry.get("timeout").is_none());
+        let expected_cmd =
+            format_hook_command_for_os(&bin, cli_ev, HarnessId::CopilotCli, cfg!(windows)).unwrap();
+        assert_eq!(entry["command"].as_str(), Some(expected_cmd.as_str()));
+    }
+
+    // Legacy $COPILOT_HOME/hooks.json stripped MemoLatch's userPromptTransformed while preserving user's hook
+    let legacy_after = read_json(&legacy_path);
+    assert!(legacy_after["hooks"].get("userPromptTransformed").is_none());
+    assert_eq!(
+        legacy_after["hooks"]["sessionStart"][0]["command"],
+        "echo keep-copilot-user"
+    );
+
+    // Also test uninstall cleans up BOTH hooks/memolatch.json AND a standalone legacy MemoLatch-only hooks.json
+    let legacy_default = home.join(".copilot").join("hooks.json");
+    fs::create_dir_all(home.join(".copilot")).unwrap();
+    fs::write(
+        &legacy_default,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "hooks": {
+                "userPromptTransformed": [
+                    { "command": legacy_cmd, "timeout": 10 }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let uninstall = uninstall_managed(&env, &vault).unwrap();
+    assert_eq!(uninstall.warnings, Vec::<String>::new());
+    assert!(!hooks_path.exists());
+    assert!(
+        !legacy_default.exists(),
+        "uninstall must cleanly remove legacy MemoLatch-only ~/.copilot/hooks.json"
+    );
+    // User-only $COPILOT_HOME/hooks.json must remain untouched
+    assert_eq!(
+        read_json(&legacy_path)["hooks"]["sessionStart"][0]["command"],
+        "echo keep-copilot-user"
+    );
+
+    // Regression (CodeAnt #1): a pre-existing user-created version-only hooks.json with empty
+    // hooks map (0 MemoLatch entries) must NEVER be deleted or modified on connect.
+    let version_only = "{\"version\": 1, \"hooks\": {}}\n";
+    fs::write(&legacy_path, version_only).unwrap();
+    let reconnect = connect_harnesses(&env, &vault, &bin, &[HarnessId::CopilotCli]).unwrap();
+    assert!(
+        legacy_path.is_file(),
+        "connect must never delete unrelated version-only legacy hooks.json"
+    );
+    assert_eq!(fs::read_to_string(&legacy_path).unwrap(), version_only);
+    assert!(!reconnect.files_written.contains(&legacy_path));
+}
+
+#[test]
+fn roo_code_rules_connect_preserve_uninstall_and_symlink_guard() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(home.join(".roo")).unwrap();
+    let bin = create_fake_binary(tmp.path(), "memolatch");
+    let env = OsEnv::for_test(home.clone());
+
+    let roo_rules = home.join(".roo").join("rules").join("memolatch.md");
+
+    // 1. Fresh connect creates ~/.roo/rules/memolatch.md with managed markers
+    connect_harnesses(&env, &vault, &bin, &[HarnessId::RooCode]).unwrap();
+    let content = fs::read_to_string(&roo_rules).unwrap();
+    assert!(content.contains(RULES_START_MARKER));
+    assert!(content.contains(RULES_END_MARKER));
+
+    // Second connect is idempotent
+    let second = connect_harnesses(&env, &vault, &bin, &[HarnessId::RooCode]).unwrap();
+    assert_eq!(second.files_written, Vec::<PathBuf>::new());
+
+    // Uninstall removes MemoLatch-created file completely
+    let report = uninstall_managed(&env, &vault).unwrap();
+    assert_eq!(report.warnings, Vec::<String>::new());
+    assert!(!roo_rules.exists());
+
+    // 2. Pre-existing user rules in ~/.roo/rules/memolatch.md are preserved across connect & uninstall
+    fs::create_dir_all(roo_rules.parent().unwrap()).unwrap();
+    fs::write(&roo_rules, "# Custom Roo Rules\nAlways run fmt.\n").unwrap();
+
+    connect_harnesses(&env, &vault, &bin, &[HarnessId::RooCode]).unwrap();
+    let merged = fs::read_to_string(&roo_rules).unwrap();
+    assert!(merged.contains("# Custom Roo Rules\nAlways run fmt."));
+    assert!(merged.contains(RULES_START_MARKER));
+
+    uninstall_managed(&env, &vault).unwrap();
+    let reverted = fs::read_to_string(&roo_rules).unwrap();
+    assert_eq!(reverted, "# Custom Roo Rules\nAlways run fmt.\n");
+    assert!(!reverted.contains(RULES_START_MARKER));
+
+    // 3. Symlink chain guard rejects symlinked ~/.roo/rules
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tmp.path().join("outside-roo");
+        fs::create_dir_all(&outside).unwrap();
+        let home2 = tmp.path().join("home2");
+        let vault2 = home2.join(".memolatch");
+        fs::create_dir_all(&vault2).unwrap();
+        fs::create_dir_all(home2.join(".roo")).unwrap();
+        symlink(&outside, home2.join(".roo").join("rules")).unwrap();
+
+        let env2 = OsEnv::for_test(home2);
+        let err = connect_harnesses(&env2, &vault2, &bin, &[HarnessId::RooCode]).unwrap_err();
+        assert!(matches!(err, MemolatchError::PathTraversal(_)));
+        assert!(!outside.join("memolatch.md").exists());
+    }
+}
+
+#[test]
+fn preview_wiring_creates_zero_files_and_lists_exact_planned_paths() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    let env = OsEnv::for_test(home.clone());
+    let cfg_root = env.config_root();
+
+    // Create only pre-existing harness dirs (NO vault dir, NO ~/.agents, NO hook/rules files)
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::create_dir_all(home.join(".copilot")).unwrap();
+    fs::create_dir_all(home.join(".roo")).unwrap();
+    fs::create_dir_all(cfg_root.join("kalki")).unwrap();
+    fs::create_dir_all(cfg_root.join("opencode")).unwrap();
+
+    let bin = tmp.path().join("memolatch");
+
+    // 1. Auto-detected dry-run preview when vault does not exist yet
+    let plan: DryRunPlan = preview_wiring(&env, &vault, &[], &bin).unwrap();
+    assert_eq!(plan.vault_root, vault.to_string_lossy());
+    assert!(plan.vault_would_create);
+
+    for expected_harness in [
+        HarnessId::ClaudeCode,
+        HarnessId::Codex,
+        HarnessId::Cursor,
+        HarnessId::CopilotCli,
+        HarnessId::RooCode,
+        HarnessId::Kalki,
+        HarnessId::OpenCode,
+    ] {
+        assert!(
+            plan.planned_harnesses.contains(&expected_harness),
+            "expected {expected_harness} in planned_harnesses: {:?}",
+            plan.planned_harnesses
+        );
+    }
+
+    assert!(
+        plan.skill_targets.contains(
+            &home
+                .join(".agents")
+                .join("skills")
+                .join("memolatch")
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(
+        plan.skill_targets.contains(
+            &home
+                .join(".claude")
+                .join("skills")
+                .join("memolatch")
+                .join("SKILL.md")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+
+    for expected_file in [
+        home.join(".claude").join("CLAUDE.md"),
+        home.join(".claude").join("settings.json"),
+        home.join(".codex").join("AGENTS.md"),
+        home.join(".codex").join("hooks.json"),
+        home.join(".codex").join("config.toml"),
+        home.join(".cursor").join("hooks.json"),
+        home.join(".copilot").join("hooks").join("memolatch.json"),
+        home.join(".roo").join("rules").join("memolatch.md"),
+        cfg_root.join("kalki").join("policy.toml"),
+        cfg_root.join("opencode").join("AGENTS.md"),
+    ] {
+        let s = expected_file.to_string_lossy().into_owned();
+        assert!(
+            plan.planned_files.contains(&s),
+            "expected '{s}' in planned_files: {:?}",
+            plan.planned_files
+        );
+    }
+
+    // CRITICAL: ZERO filesystem mutations occurred!
+    assert!(!vault.exists());
+    assert!(!home.join(".agents").exists());
+    assert!(!home.join(".claude").join("settings.json").exists());
+    assert!(!home.join(".claude").join("CLAUDE.md").exists());
+    assert!(!home.join(".cursor").join("hooks.json").exists());
+    assert!(!home.join(".copilot").join("hooks").exists());
+    assert!(!home.join(".roo").join("rules").exists());
+    assert!(!cfg_root.join("kalki").join("policy.toml").exists());
+
+    // 2. Explicit requested targets + existing vault config -> vault_would_create == false
+    fs::create_dir_all(vault.join(".latch")).unwrap();
+    fs::write(
+        vault.join(".latch").join("config.toml"),
+        "auto_adopt = true\n",
+    )
+    .unwrap();
+
+    let explicit = preview_wiring(
+        &env,
+        &vault,
+        &[HarnessId::Antigravity, HarnessId::RooCode],
+        &bin,
+    )
+    .unwrap();
+    assert!(!explicit.vault_would_create);
+    assert_eq!(
+        explicit.planned_harnesses,
+        vec![HarnessId::Antigravity, HarnessId::RooCode]
+    );
+    assert!(
+        explicit.planned_files.contains(
+            &home
+                .join(".gemini")
+                .join("config")
+                .join("hooks.json")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(
+        explicit.planned_files.contains(
+            &home
+                .join(".roo")
+                .join("rules")
+                .join("memolatch.md")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(!home.join(".gemini").exists());
+    assert!(!home.join(".roo").join("rules").exists());
+}
+
+#[test]
+fn doctor_checks_path_visibility_and_claude_codex_memory_coexistence() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let vault = home.join(".memolatch");
+    let empty_dir = tmp.path().join("empty-bin");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&empty_dir).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+
+    let native_bin_name = if cfg!(windows) {
+        "memolatch.exe"
+    } else {
+        "memolatch"
+    };
+    let install_bin_dir = if cfg!(windows) {
+        home.join("AppData")
+            .join("Local")
+            .join("memolatch")
+            .join("bin")
+    } else {
+        home.join(".local").join("bin")
+    };
+    fs::create_dir_all(&install_bin_dir).unwrap();
+
+    // Put a differently-named executable inside `empty_dir` and point `binary_path` at it:
+    // doctor must NEVER return a false Pass from directory membership alone.
+    let other_bin = create_fake_binary(&empty_dir, "harness_wiring-test-bin");
+    let joined_path = std::env::join_paths([&empty_dir, &install_bin_dir])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. Native host PATH contains empty install dir + differently-named binary -> Warn (never Fail!)
+    let mut env = OsEnv::for_test(home.clone());
+    env.path_env = Some(joined_path);
+    env.binary_path = Some(other_bin);
+
+    let checks = check_coexistence_and_harnesses(&env, &vault);
+    let path_chk = checks
+        .iter()
+        .find(|c| c.id == "env.path_visibility")
+        .unwrap();
+    assert_eq!(path_chk.status, DoctorStatus::Warn);
+    let expected_remediation_hint = if cfg!(windows) {
+        "%LOCALAPPDATA%\\memolatch\\bin"
+    } else {
+        ".local/bin"
+    };
+    assert!(
+        path_chk
+            .remediation
+            .as_deref()
+            .unwrap()
+            .contains(expected_remediation_hint)
+    );
+
+    // Claude settings absent/default & Codex without memories/ -> Pass (never Fail!)
+    let claude_mem = checks
+        .iter()
+        .find(|c| c.id == "coexistence.claude_auto_memory")
+        .unwrap();
+    assert_eq!(claude_mem.status, DoctorStatus::Pass);
+
+    let codex_mem = checks
+        .iter()
+        .find(|c| c.id == "coexistence.codex_memory")
+        .unwrap();
+    assert_eq!(codex_mem.status, DoctorStatus::Pass);
+
+    // 2. Placing an actual `memolatch` / `memolatch.exe` inside a PATH dir makes env.path_visibility Pass
+    create_fake_binary(&install_bin_dir, native_bin_name);
+    let checks_on_path = check_coexistence_and_harnesses(&env, &vault);
+    assert_eq!(
+        checks_on_path
+            .iter()
+            .find(|c| c.id == "env.path_visibility")
+            .unwrap()
+            .status,
+        DoctorStatus::Pass
+    );
+
+    // 3. Claude MEMORY.md and Codex memories/ trigger gentle coexistence Warn (never Fail!)
+    let claude_mem_dir = home
+        .join(".claude")
+        .join("projects")
+        .join("demo-repo")
+        .join("memory");
+    fs::create_dir_all(&claude_mem_dir).unwrap();
+    fs::write(claude_mem_dir.join("MEMORY.md"), "# Auto Memory\n").unwrap();
+    fs::write(
+        home.join(".claude").join("settings.json"),
+        "{\"model\": \"claude-opus-4-6\"}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(home.join(".codex").join("memories")).unwrap();
+
+    let checks_coexist = check_coexistence_and_harnesses(&env, &vault);
+    let claude_warn = checks_coexist
+        .iter()
+        .find(|c| c.id == "coexistence.claude_auto_memory")
+        .unwrap();
+    assert_eq!(claude_warn.status, DoctorStatus::Warn);
+    assert!(claude_warn.message.contains("MEMORY.md"));
+
+    let codex_warn = checks_coexist
+        .iter()
+        .find(|c| c.id == "coexistence.codex_memory")
+        .unwrap();
+    assert_eq!(codex_warn.status, DoctorStatus::Warn);
+    assert!(codex_warn.message.contains("memories"));
+
+    // 4. Setting autoMemoryEnabled: false in ~/.claude/settings.json transitions Claude check to Pass
+    fs::write(
+        home.join(".claude").join("settings.json"),
+        "{\"autoMemoryEnabled\": false}\n",
+    )
+    .unwrap();
+    let checks_disabled = check_coexistence_and_harnesses(&env, &vault);
+    assert_eq!(
+        checks_disabled
+            .iter()
+            .find(|c| c.id == "coexistence.claude_auto_memory")
+            .unwrap()
+            .status,
+        DoctorStatus::Pass
+    );
+
+    // 5. Simulated Windows PATH visibility check uses `;` separator and requires actual memolatch.exe
+    let local_app_data = home.join("WinAppData").join("Local");
+    let win_bin_dir = local_app_data.join("memolatch").join("bin");
+    fs::create_dir_all(&win_bin_dir).unwrap();
+    let mut win_env = OsEnv::for_test(home);
+    win_env.os = "windows".to_owned();
+    win_env.local_app_data = Some(local_app_data);
+    win_env.path_env = Some(format!("{};{}", empty_dir.display(), win_bin_dir.display()));
+
+    // Empty %LOCALAPPDATA%\memolatch\bin on PATH without memolatch.exe -> Warn
+    let win_missing = check_coexistence_and_harnesses(&win_env, &vault);
+    let win_warn = win_missing
+        .iter()
+        .find(|c| c.id == "env.path_visibility")
+        .unwrap();
+    assert_eq!(win_warn.status, DoctorStatus::Warn);
+    assert!(
+        win_warn
+            .remediation
+            .as_deref()
+            .unwrap()
+            .contains("%LOCALAPPDATA%\\memolatch\\bin")
+    );
+
+    // Creating memolatch.exe inside %LOCALAPPDATA%\memolatch\bin -> Pass
+    create_fake_binary(&win_bin_dir, "memolatch.exe");
+    let win_present = check_coexistence_and_harnesses(&win_env, &vault);
+    assert_eq!(
+        win_present
+            .iter()
+            .find(|c| c.id == "env.path_visibility")
+            .unwrap()
+            .status,
+        DoctorStatus::Pass
+    );
 }

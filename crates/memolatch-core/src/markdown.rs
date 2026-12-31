@@ -244,6 +244,9 @@ pub struct ParsedVaultDoc<'a> {
     pub heading: Option<String>,
     /// Optional introductory prose appearing before the first entry/section.
     pub preamble: String,
+    /// Optional human-authored `##` headings or plain freehand paragraphs
+    /// appearing after structured entries (preserved across canonical re-renders).
+    pub trailing_notes: String,
     /// Ordered sequence of structured entries and human freehand sections.
     pub sections: Vec<ParsedSection>,
     /// All unique `[[wikilinks]]` found in the document body outside code spans.
@@ -472,6 +475,8 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
 
     let mut heading: Option<String> = None;
     let mut preamble_lines: Vec<&str> = Vec::new();
+    let mut trailing_blocks: Vec<String> = Vec::new();
+    let mut current_trailing: Vec<&str> = Vec::new();
     let mut sections: Vec<ParsedSection> = Vec::new();
 
     let mut active_entry: Option<(EntryMarkerAttrs, Vec<&str>)> = None;
@@ -516,6 +521,8 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
                 fh_lines.push(raw_line);
             } else if sections.is_empty() {
                 preamble_lines.push(raw_line);
+            } else {
+                current_trailing.push(raw_line);
             }
             continue;
         }
@@ -526,6 +533,8 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
                 fh_lines.push(raw_line);
             } else if sections.is_empty() {
                 preamble_lines.push(raw_line);
+            } else {
+                current_trailing.push(raw_line);
             }
             continue;
         }
@@ -538,6 +547,7 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
 
         if is_ml_entry_open_candidate(line_no_trail) {
             flush_freehand(&mut active_freehand, &mut sections);
+            flush_trailing(&mut current_trailing, &mut trailing_blocks);
             let attrs = parse_entry_marker(line_no_trail)?;
             active_entry = Some((attrs, Vec::new()));
             continue;
@@ -545,6 +555,7 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
 
         if let Some(rest) = raw_line.strip_prefix("### ") {
             flush_freehand(&mut active_freehand, &mut sections);
+            flush_trailing(&mut current_trailing, &mut trailing_blocks);
             let title = rest.trim().to_owned();
             active_freehand = Some((title, Vec::new()));
             continue;
@@ -555,6 +566,7 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
                 preamble_lines.push(raw_line);
             } else {
                 flush_freehand(&mut active_freehand, &mut sections);
+                current_trailing.push(raw_line);
             }
             continue;
         }
@@ -572,6 +584,8 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
             fh_lines.push(raw_line);
         } else if sections.is_empty() {
             preamble_lines.push(raw_line);
+        } else {
+            current_trailing.push(raw_line);
         }
     }
 
@@ -582,13 +596,16 @@ pub fn parse_vault_markdown(input: &str) -> Result<ParsedVaultDoc<'_>> {
     }
 
     flush_freehand(&mut active_freehand, &mut sections);
+    flush_trailing(&mut current_trailing, &mut trailing_blocks);
 
     let preamble = join_trimmed_lf(&preamble_lines);
+    let trailing_notes = trailing_blocks.join("\n\n");
 
     Ok(ParsedVaultDoc {
         frontmatter,
         heading,
         preamble,
+        trailing_notes,
         sections,
         wikilinks,
     })
@@ -728,7 +745,22 @@ pub fn render_vault_markdown_with_preamble(
     preamble: &str,
     entries: &[MemoryEntry],
 ) -> String {
-    let mut out = String::with_capacity(512 + preamble.len() + entries.len() * 256);
+    render_vault_markdown_with_notes(meta, heading, preamble, "", entries)
+}
+
+/// Serializes a complete MemoLatch vault Markdown document while preserving
+/// both user-authored `preamble` prose (before structured entries) and
+/// `trailing_notes` (any `##` headings or plain freehand paragraphs authored
+/// after structured entries).
+pub fn render_vault_markdown_with_notes(
+    meta: &VaultFrontmatterMeta,
+    heading: &str,
+    preamble: &str,
+    trailing_notes: &str,
+    entries: &[MemoryEntry],
+) -> String {
+    let mut out =
+        String::with_capacity(512 + preamble.len() + trailing_notes.len() + entries.len() * 256);
 
     out.push_str("---\n");
     let schema_ver = if meta.schema_version == 0 {
@@ -794,10 +826,10 @@ pub fn render_vault_markdown_with_preamble(
     }
 
     let clean_preamble = normalize_lf(preamble);
-    let trimmed_preamble = clean_preamble.trim_matches('\n');
+    let trimmed_preamble = join_trimmed_lf(&split_lines_zero_copy(&clean_preamble));
     if !trimmed_preamble.is_empty() {
         out.push('\n');
-        out.push_str(trimmed_preamble);
+        out.push_str(&trimmed_preamble);
         out.push('\n');
     }
 
@@ -813,6 +845,14 @@ pub fn render_vault_markdown_with_preamble(
     for entry in ordered {
         out.push('\n');
         out.push_str(&render_entry_block(entry));
+        out.push('\n');
+    }
+
+    let clean_trailing = normalize_lf(trailing_notes);
+    let trimmed_trailing = join_trimmed_lf(&split_lines_zero_copy(&clean_trailing));
+    if !trimmed_trailing.is_empty() {
+        out.push('\n');
+        out.push_str(&trimmed_trailing);
         out.push('\n');
     }
 
@@ -1755,6 +1795,16 @@ fn flush_freehand(
     if let Some((title, lines)) = active_freehand.take() {
         let body = join_trimmed_lf(&lines);
         sections.push(ParsedSection::HumanFreehand { title, body });
+    }
+}
+
+fn flush_trailing(current_trailing: &mut Vec<&str>, trailing_blocks: &mut Vec<String>) {
+    if !current_trailing.is_empty() {
+        let block = join_trimmed_lf(current_trailing);
+        if !block.is_empty() {
+            trailing_blocks.push(block);
+        }
+        current_trailing.clear();
     }
 }
 

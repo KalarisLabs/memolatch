@@ -90,6 +90,9 @@ pub struct OsEnv {
     /// Active `GROK_HOME` override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok_home: Option<PathBuf>,
+    /// Active `COPILOT_HOME` override (GitHub Copilot CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copilot_home: Option<PathBuf>,
     /// Active `DSH_HOME` override (DeepSeek Harness).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsh_home: Option<PathBuf>,
@@ -114,9 +117,21 @@ pub struct OsEnv {
     /// Active `GROK_HOOK_EVENT` value (used by Grok Build anti-double-fire guard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok_hook_event: Option<String>,
+    /// Active `CURSOR_VERSION` value (used by Cursor + Claude Code anti-double-fire guard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_version: Option<String>,
+    /// Active `TERM_PROGRAM` value (distinguishes standalone CLI sessions in integrated terminals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_program: Option<String>,
     /// Active `CLAUDE_PROJECT_DIR` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_project_dir: Option<PathBuf>,
+    /// Active `PATH` environment variable (used by doctor `env.path_visibility` check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_env: Option<String>,
+    /// Resolved path to the running `memolatch` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<PathBuf>,
     /// `true` when running inside a container (Docker / Podman / OpenHands sandbox).
     pub in_container: bool,
 }
@@ -146,6 +161,7 @@ impl OsEnv {
             claude_config_dir: env_path("CLAUDE_CONFIG_DIR"),
             codex_home: env_path("CODEX_HOME"),
             grok_home: env_path("GROK_HOME"),
+            copilot_home: env_path("COPILOT_HOME"),
             dsh_home: env_path("DSH_HOME"),
             pi_coding_agent_dir: env_path("PI_CODING_AGENT_DIR"),
             omp_profile: env_non_empty("OMP_PROFILE"),
@@ -154,7 +170,11 @@ impl OsEnv {
             paseo_agent_id: env_non_empty("PASEO_AGENT_ID"),
             claude_agent_teams: env_non_empty("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"),
             grok_hook_event: env_non_empty("GROK_HOOK_EVENT"),
+            cursor_version: env_non_empty("CURSOR_VERSION"),
+            term_program: env_non_empty("TERM_PROGRAM"),
             claude_project_dir: env_path("CLAUDE_PROJECT_DIR"),
+            path_env: env_non_empty("PATH"),
+            binary_path: std::env::current_exe().ok(),
             in_container,
         })
     }
@@ -172,6 +192,7 @@ impl OsEnv {
             claude_config_dir: None,
             codex_home: None,
             grok_home: None,
+            copilot_home: None,
             dsh_home: None,
             pi_coding_agent_dir: None,
             omp_profile: None,
@@ -180,7 +201,11 @@ impl OsEnv {
             paseo_agent_id: None,
             claude_agent_teams: None,
             grok_hook_event: None,
+            cursor_version: None,
+            term_program: None,
             claude_project_dir: None,
+            path_env: None,
+            binary_path: None,
             in_container: false,
         }
     }
@@ -276,6 +301,13 @@ impl OsEnv {
         self.grok_home
             .clone()
             .unwrap_or_else(|| self.home.join(".grok"))
+    }
+
+    /// Resolves GitHub Copilot CLI's home directory (`$COPILOT_HOME` or `~/.copilot`).
+    pub fn copilot_dir(&self) -> PathBuf {
+        self.copilot_home
+            .clone()
+            .unwrap_or_else(|| self.home.join(".copilot"))
     }
 
     /// Resolves DeepSeek Harness's home directory (`$DSH_HOME` or `~/.dsh`).
@@ -529,6 +561,9 @@ impl OsEnv {
         cloned.grok_home = cloned
             .grok_home
             .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
+        cloned.copilot_home = cloned
+            .copilot_home
+            .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
         cloned.dsh_home = cloned
             .dsh_home
             .filter(|p| self.is_confined_provider_dir(p, Some(vault_root)));
@@ -588,6 +623,22 @@ pub struct UninstallReport {
     /// Non-fatal warnings encountered during uninstall.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Read-only preview of vault initialization and harness wiring actions
+/// returned by [`preview_wiring`] without mutating the filesystem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DryRunPlan {
+    /// Vault root directory that would be used or initialized.
+    pub vault_root: String,
+    /// `true` when `<vault_root>/.latch/config.toml` does not exist yet.
+    pub vault_would_create: bool,
+    /// Exact real-copy `SKILL.md` destinations that would be created or refreshed.
+    pub skill_targets: Vec<String>,
+    /// Resolved harnesses that would be wired (auto-detected if `requested` is empty).
+    pub planned_harnesses: Vec<HarnessId>,
+    /// Exact hook, rules, policy, and skills-registry config files that would be patched.
+    pub planned_files: Vec<String>,
 }
 
 /// Returns the canonical compact global rules block (`< 180 tokens`).
@@ -771,14 +822,24 @@ fn detect_installed_harnesses_with_vault(
         }
     }
 
-    // 7. GitHub Copilot CLI (~/.copilot)
-    detect_simple_dir(
-        &mut detected,
-        HarnessId::CopilotCli,
-        env.home.join(".copilot"),
-        "~/.copilot",
-        false,
-    );
+    // 7. GitHub Copilot CLI (~/.copilot / $COPILOT_HOME)
+    {
+        let copilot_dir = env.copilot_dir();
+        if is_dir(&copilot_dir) {
+            let via = if env.copilot_home.is_some() {
+                "$COPILOT_HOME"
+            } else {
+                "~/.copilot"
+            };
+            detected.push(DetectedHarness {
+                id: HarnessId::CopilotCli,
+                config_dir: copilot_dir,
+                extra_config_dirs: Vec::new(),
+                detected_via: via.to_owned(),
+                is_orchestrator: false,
+            });
+        }
+    }
 
     // 8. Qwen Code (~/.qwen)
     detect_simple_dir(
@@ -1030,6 +1091,194 @@ fn detect_installed_harnesses_with_vault(
     detected
 }
 
+/// Computes a read-only dry-run plan of vault initialization, skill copies,
+/// resolved harnesses, and config files that [`connect_harnesses`] would touch.
+///
+/// Performs **zero** filesystem mutations (never creates directories or writes files).
+pub fn preview_wiring(
+    env: &OsEnv,
+    vault_root: &Path,
+    requested: &[HarnessId],
+    binary_path: &Path,
+) -> Result<DryRunPlan> {
+    let planned_harnesses: Vec<HarnessId> = if requested.is_empty() {
+        detect_installed_harnesses_with_vault(env, Some(vault_root))
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    } else {
+        dedup_harnesses(requested)
+    };
+
+    let vault_would_create = !vault_root.join(".latch").join("config.toml").exists();
+    let mut skill_targets = Vec::new();
+    let mut planned_files = Vec::new();
+
+    push_unique_string(
+        &mut skill_targets,
+        &env.canonical_agents_skills_dir()
+            .join("memolatch")
+            .join("SKILL.md"),
+    );
+
+    for harness in &planned_harnesses {
+        if harness.tier() == 1 {
+            // Validate binary_path quoting/safety without touching disk.
+            let _ = format_hook_command(binary_path, "session-start", *harness)?;
+        }
+
+        match harness {
+            HarnessId::ClaudeCode => {
+                for dir in env.claude_config_dirs_with_vault(Some(vault_root)) {
+                    push_unique_string(
+                        &mut skill_targets,
+                        &dir.join("skills").join("memolatch").join("SKILL.md"),
+                    );
+                    push_unique_string(&mut planned_files, &dir.join("CLAUDE.md"));
+                    push_unique_string(&mut planned_files, &dir.join("settings.json"));
+                }
+            }
+            HarnessId::Codex => {
+                for codex_home in env.codex_homes_with_vault(Some(vault_root)) {
+                    push_unique_string(&mut planned_files, &codex_home.join("AGENTS.md"));
+                    push_unique_string(&mut planned_files, &codex_home.join("hooks.json"));
+                    push_unique_string(&mut planned_files, &codex_home.join("config.toml"));
+                }
+            }
+            HarnessId::Antigravity => {
+                let gemini_dir = env.home.join(".gemini");
+                let config_dir = gemini_dir.join("config");
+                push_unique_string(
+                    &mut skill_targets,
+                    &config_dir.join("skills").join("memolatch").join("SKILL.md"),
+                );
+                push_unique_string(&mut planned_files, &config_dir.join("skills.json"));
+                push_unique_string(&mut planned_files, &gemini_dir.join("GEMINI.md"));
+                push_unique_string(&mut planned_files, &config_dir.join("hooks.json"));
+            }
+            HarnessId::GrokBuild => {
+                let grok_dir = env.grok_dir();
+                push_unique_string(
+                    &mut planned_files,
+                    &grok_dir.join("rules").join("memolatch.md"),
+                );
+                push_unique_string(
+                    &mut planned_files,
+                    &grok_dir.join("hooks").join("memolatch.json"),
+                );
+            }
+            HarnessId::Cursor => {
+                push_unique_string(
+                    &mut planned_files,
+                    &env.home.join(".cursor").join("hooks.json"),
+                );
+            }
+            HarnessId::QwenCode => {
+                push_unique_string(
+                    &mut planned_files,
+                    &env.home.join(".qwen").join("settings.json"),
+                );
+            }
+            HarnessId::CopilotCli => {
+                let copilot_dir = env.copilot_dir();
+                push_unique_string(
+                    &mut planned_files,
+                    &copilot_dir.join("hooks").join("memolatch.json"),
+                );
+                let legacy_hooks = copilot_dir.join("hooks.json");
+                if file_contains_memolatch_hook(&legacy_hooks) {
+                    push_unique_string(&mut planned_files, &legacy_hooks);
+                }
+            }
+            HarnessId::Devin => {
+                push_unique_string(&mut planned_files, &env.devin_dir().join("settings.json"));
+            }
+            HarnessId::FactoryDroid => {
+                push_unique_string(
+                    &mut planned_files,
+                    &env.home.join(".factory").join("settings.json"),
+                );
+            }
+            HarnessId::OhMyPi => {
+                let omp_agent = env.omp_agent_dir();
+                push_unique_string(
+                    &mut skill_targets,
+                    &omp_agent.join("skills").join("memolatch").join("SKILL.md"),
+                );
+                push_unique_string(&mut planned_files, &omp_agent.join("RULES.md"));
+            }
+            HarnessId::DeepSeekHarness => {
+                push_unique_string(&mut planned_files, &env.dsh_dir().join("AGENTS.md"));
+            }
+            HarnessId::OpenCode => {
+                push_unique_string(&mut planned_files, &env.opencode_dir().join("AGENTS.md"));
+            }
+            HarnessId::Goose => {
+                push_unique_string(&mut planned_files, &env.goose_dir().join(".goosehints"));
+            }
+            HarnessId::Amp => {
+                push_unique_string(
+                    &mut skill_targets,
+                    &env.amp_agents_skills_dir()
+                        .join("memolatch")
+                        .join("SKILL.md"),
+                );
+                push_unique_string(&mut planned_files, &env.amp_dir().join("AGENTS.md"));
+            }
+            HarnessId::Cline => {
+                push_unique_string(
+                    &mut skill_targets,
+                    &env.home
+                        .join(".cline")
+                        .join("skills")
+                        .join("memolatch")
+                        .join("SKILL.md"),
+                );
+                push_unique_string(
+                    &mut planned_files,
+                    &env.home
+                        .join("Documents")
+                        .join("Cline")
+                        .join("Rules")
+                        .join("memolatch.md"),
+                );
+            }
+            HarnessId::Kalki => {
+                push_unique_string(&mut planned_files, &env.kalki_dir().join("policy.toml"));
+            }
+            HarnessId::Windsurf => {
+                push_unique_string(
+                    &mut planned_files,
+                    &env.home
+                        .join(".codeium")
+                        .join("windsurf")
+                        .join("memories")
+                        .join("global_rules.md"),
+                );
+            }
+            HarnessId::RooCode => {
+                push_unique_string(
+                    &mut planned_files,
+                    &env.home.join(".roo").join("rules").join("memolatch.md"),
+                );
+            }
+            HarnessId::Junie
+            | HarnessId::OpenHands
+            | HarnessId::T3Code
+            | HarnessId::Paseo
+            | HarnessId::Generic => {}
+        }
+    }
+
+    Ok(DryRunPlan {
+        vault_root: vault_root.to_string_lossy().into_owned(),
+        vault_would_create,
+        skill_targets,
+        planned_harnesses,
+        planned_files,
+    })
+}
+
 /// Connects the specified `targets` (or all auto-detected installed harnesses
 /// when `targets` is empty):
 /// - Always writes the canonical real copy `~/.agents/skills/memolatch/SKILL.md`
@@ -1037,7 +1286,7 @@ fn detect_installed_harnesses_with_vault(
 /// - Fans out real skill copies to non-`~/.agents` roots (Claude Code + custom
 ///   `CLAUDE_CONFIG_DIR`, Antigravity + `skills.json`, Cline, Amp, Oh-My-Pi).
 /// - Upserts compact `< 180 token` `<!-- memolatch:start --> ... <!-- memolatch:end -->`
-///   blocks into global rules files (including Oh-My-Pi's `RULES.md`!).
+///   blocks into global rules files (including Oh-My-Pi's `RULES.md` and Roo Code's `memolatch.md`).
 /// - Inserts Kalki-Code's `allow-memolatch` rule strictly AFTER all `action = "deny"` rules.
 /// - Idempotently merges native lifecycle hooks invoking `binary_path` directly
 ///   (zero POSIX shell wrappers on Windows) without clobbering user hooks.
@@ -1192,6 +1441,7 @@ pub fn uninstall_managed(env: &OsEnv, vault_root: &Path) -> Result<UninstallRepo
     }
 
     let canonical_vault = fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
+    let mut processed_hook_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     for entry in &entries {
         if is_path_inside_vault(&entry.path, &canonical_vault) {
@@ -1211,6 +1461,7 @@ pub fn uninstall_managed(env: &OsEnv, vault_root: &Path) -> Result<UninstallRepo
                 uninstall_rules_block(env, entry, &mut report);
             }
             ManagedKind::HookConfig => {
+                processed_hook_paths.insert(entry.path.clone());
                 uninstall_hook_config(env, entry, &mut report);
             }
             ManagedKind::PolicyRule => {
@@ -1220,6 +1471,36 @@ pub fn uninstall_managed(env: &OsEnv, vault_root: &Path) -> Result<UninstallRepo
                 uninstall_skills_registry(env, entry, &mut report);
             }
         }
+    }
+
+    // Defensively clean up any legacy flat Copilot CLI `hooks.json` entries
+    // that predate the migration to `hooks/memolatch.json`.
+    let mut legacy_copilot_paths = Vec::new();
+    push_unique_path(
+        &mut legacy_copilot_paths,
+        env.copilot_dir().join("hooks.json"),
+    );
+    push_unique_path(
+        &mut legacy_copilot_paths,
+        env.home.join(".copilot").join("hooks.json"),
+    );
+    for legacy_path in legacy_copilot_paths {
+        if processed_hook_paths.contains(&legacy_path)
+            || is_path_inside_vault(&legacy_path, &canonical_vault)
+            || reject_symlink_chain_for_env(env, &legacy_path).is_err()
+            || !file_contains_memolatch_hook(&legacy_path)
+        {
+            continue;
+        }
+        let synthetic = ManagedFileEntry {
+            path: legacy_path,
+            kind: ManagedKind::HookConfig,
+            harness: Some(HarnessId::CopilotCli),
+            blake3: String::new(),
+            created_by_memolatch: true,
+            updated_at: now_rfc3339_utc(),
+        };
+        uninstall_hook_config(env, &synthetic, &mut report);
     }
 
     // Reset managed manifest cleanly while preserving the vault itself.
@@ -1246,7 +1527,10 @@ pub fn check_coexistence_and_harnesses(env: &OsEnv, vault_root: &Path) -> Vec<Do
         &expected_skill_hash,
     ));
 
-    // 2. Detected harnesses summary
+    // 2. PATH visibility check (Warn-only; never Fail)
+    checks.push(check_path_visibility(env));
+
+    // 3. Detected harnesses summary
     let detected = detect_installed_harnesses(env);
     if detected.is_empty() {
         checks.push(DoctorCheck {
@@ -1267,7 +1551,7 @@ pub fn check_coexistence_and_harnesses(env: &OsEnv, vault_root: &Path) -> Vec<Do
         });
     }
 
-    // 3. Managed manifest JSON/TOML parse validation & wired binary path checks
+    // 4. Managed manifest JSON/TOML parse validation & wired binary path checks
     match load_managed_manifest(vault_root) {
         Ok(manifest) => {
             validate_managed_files(&manifest, &expected_skill_hash, &mut checks);
@@ -1286,25 +1570,35 @@ pub fn check_coexistence_and_harnesses(env: &OsEnv, vault_root: &Path) -> Vec<Do
         }
     }
 
-    // 4. Oh-My-Pi built-in memory backend conflict & RULES.md subagent checks
+    // 5. Oh-My-Pi built-in memory backend conflict & RULES.md subagent checks
     if detected.iter().any(|d| d.id == HarnessId::OhMyPi) {
         checks.push(check_omp_memory_coexistence(env));
         checks.push(check_omp_rules_file(env));
     }
 
-    // 5. Kalki-Code deny-first policy ordering check
+    // 6. Kalki-Code deny-first policy ordering check
     if detected.iter().any(|d| d.id == HarnessId::Kalki) {
         checks.push(check_kalki_policy(env));
     }
 
-    // 6. Hindsight / competing memory hooks coexistence notice (never deletes foreign hooks)
+    // 7. Hindsight / competing memory hooks coexistence notice (never deletes foreign hooks)
     if let Some(hindsight_check) = check_hindsight_coexistence(env) {
         checks.push(hindsight_check);
     }
 
-    // 7. Grok Build + Claude Code anti-double-fire confirmation
-    let has_grok = detected.iter().any(|d| d.id == HarnessId::GrokBuild);
+    // 8. Claude Code built-in auto-memory coexistence check (never Fail)
     let has_claude = detected.iter().any(|d| d.id == HarnessId::ClaudeCode);
+    if has_claude {
+        checks.push(check_claude_auto_memory_coexistence(env));
+    }
+
+    // 9. Codex CLI built-in memories directory coexistence check (never Fail)
+    if detected.iter().any(|d| d.id == HarnessId::Codex) {
+        checks.push(check_codex_memory_coexistence(env));
+    }
+
+    // 10. Grok Build + Claude Code & Cursor + Claude Code anti-double-fire confirmations
+    let has_grok = detected.iter().any(|d| d.id == HarnessId::GrokBuild);
     if has_grok && has_claude {
         checks.push(DoctorCheck {
             id: "coexistence.grok_claude_merge".to_owned(),
@@ -1314,8 +1608,18 @@ pub fn check_coexistence_and_harnesses(env: &OsEnv, vault_root: &Path) -> Vec<Do
             remediation: None,
         });
     }
+    let has_cursor = detected.iter().any(|d| d.id == HarnessId::Cursor);
+    if has_cursor && has_claude {
+        checks.push(DoctorCheck {
+            id: "coexistence.cursor_claude_merge".to_owned(),
+            name: "Cursor / Claude Hook Merge Guard".to_owned(),
+            status: DoctorStatus::Pass,
+            message: "Both Cursor and Claude Code detected; MemoLatch guards Claude hooks on CURSOR_VERSION when ~/.cursor/hooks.json is wired to prevent double-firing.".to_owned(),
+            remediation: None,
+        });
+    }
 
-    // 8. OpenHands / Docker container MEMOLATCH_VAULT bind-mount check
+    // 11. OpenHands / Docker container MEMOLATCH_VAULT bind-mount check
     if env.in_container || detected.iter().any(|d| d.id == HarnessId::OpenHands) {
         checks.push(check_container_vault_mount(env, vault_root));
     }
@@ -1559,6 +1863,15 @@ pub fn strip_delimited_block(existing: &str) -> (String, bool) {
 // Internal per-harness wiring
 // ---------------------------------------------------------------------------
 
+/// Retired per-prompt / legacy hook event keys stripped cleanly on reconnect so
+/// existing users upgrading MemoLatch do not retain dead per-prompt hook spawns.
+const RETIRED_HOOK_EVENTS: &[&str] = &[
+    "UserPromptSubmit",
+    "beforeSubmitPrompt",
+    "userPromptTransformed",
+    "agentStop",
+];
+
 #[derive(Debug, Clone, Copy)]
 struct HookSpec<'a> {
     native_event: &'a str,
@@ -1572,8 +1885,10 @@ enum HookShape {
     NestedInHooksKey,
     /// Antigravity named top-level `{ "memolatch": { "<Event>": [ { "hooks": [ { "type": "command", "command": ..., "timeout": N } ] } ] } }`
     AntigravityNamed,
-    /// Cursor/Copilot flat `{ "version": 1, "hooks": { "<event>": [ { "command": ..., "timeout": N } ] } }`
+    /// Cursor flat `{ "version": 1, "hooks": { "<event>": [ { "command": ..., "timeout": N } ] } }`
     FlatWithVersion,
+    /// Copilot CLI `{ "version": 1, "hooks": { "<event>": [ { "type": "command", "command": ..., "timeoutSec": N } ] } }`
+    CopilotCommand,
 }
 
 fn connect_single_harness(
@@ -1592,11 +1907,6 @@ fn connect_single_harness(
                     native_event: "SessionStart",
                     cli_event: "session-start",
                     timeout: 30,
-                },
-                HookSpec {
-                    native_event: "UserPromptSubmit",
-                    cli_event: "pre-prompt",
-                    timeout: 10,
                 },
                 HookSpec {
                     native_event: "PostToolUse",
@@ -1650,11 +1960,6 @@ fn connect_single_harness(
                     native_event: "SessionStart",
                     cli_event: "session-start",
                     timeout: 30,
-                },
-                HookSpec {
-                    native_event: "UserPromptSubmit",
-                    cli_event: "pre-prompt",
-                    timeout: 10,
                 },
                 HookSpec {
                     native_event: "PostToolUse",
@@ -1805,8 +2110,8 @@ fn connect_single_harness(
                     timeout: 30,
                 },
                 HookSpec {
-                    native_event: "beforeSubmitPrompt",
-                    cli_event: "pre-prompt",
+                    native_event: "postToolUse",
+                    cli_event: "post-tool",
                     timeout: 10,
                 },
                 HookSpec {
@@ -1842,11 +2147,6 @@ fn connect_single_harness(
                     timeout: 30_000,
                 },
                 HookSpec {
-                    native_event: "UserPromptSubmit",
-                    cli_event: "pre-prompt",
-                    timeout: 10_000,
-                },
-                HookSpec {
                     native_event: "PostToolUse",
                     cli_event: "post-tool",
                     timeout: 10_000,
@@ -1870,7 +2170,7 @@ fn connect_single_harness(
             )?;
         }
         HarnessId::CopilotCli => {
-            let copilot_dir = env.home.join(".copilot");
+            let copilot_dir = env.copilot_dir();
             let specs = [
                 HookSpec {
                     native_event: "sessionStart",
@@ -1878,27 +2178,28 @@ fn connect_single_harness(
                     timeout: 30,
                 },
                 HookSpec {
-                    native_event: "userPromptTransformed",
-                    cli_event: "pre-prompt",
+                    native_event: "postToolUse",
+                    cli_event: "post-tool",
                     timeout: 10,
                 },
                 HookSpec {
-                    native_event: "agentStop",
+                    native_event: "stop",
                     cli_event: "stop",
                     timeout: 60,
                 },
             ];
             patch_hooks_json(
                 env,
-                &copilot_dir.join("hooks.json"),
+                &copilot_dir.join("hooks").join("memolatch.json"),
                 HarnessId::CopilotCli,
                 binary_path,
-                HookShape::FlatWithVersion,
+                HookShape::CopilotCommand,
                 &specs,
                 manifest,
                 now,
                 report,
             )?;
+            cleanup_legacy_copilot_hooks(env, &copilot_dir, manifest, report)?;
         }
         HarnessId::Devin => {
             let devin_dir = env.devin_dir();
@@ -1907,11 +2208,6 @@ fn connect_single_harness(
                     native_event: "SessionStart",
                     cli_event: "session-start",
                     timeout: 30,
-                },
-                HookSpec {
-                    native_event: "UserPromptSubmit",
-                    cli_event: "pre-prompt",
-                    timeout: 10,
                 },
                 HookSpec {
                     native_event: "PostToolUse",
@@ -1943,11 +2239,6 @@ fn connect_single_harness(
                     native_event: "SessionStart",
                     cli_event: "session-start",
                     timeout: 30,
-                },
-                HookSpec {
-                    native_event: "UserPromptSubmit",
-                    cli_event: "pre-prompt",
-                    timeout: 10,
                 },
                 HookSpec {
                     native_event: "PostToolUse",
@@ -2094,8 +2385,17 @@ fn connect_single_harness(
                 report,
             )?;
         }
-        HarnessId::RooCode
-        | HarnessId::Junie
+        HarnessId::RooCode => {
+            patch_rules_file(
+                env,
+                &env.home.join(".roo").join("rules").join("memolatch.md"),
+                HarnessId::RooCode,
+                manifest,
+                now,
+                report,
+            )?;
+        }
+        HarnessId::Junie
         | HarnessId::OpenHands
         | HarnessId::T3Code
         | HarnessId::Paseo
@@ -2363,6 +2663,7 @@ fn patch_hooks_json(
                     path.display()
                 )));
             };
+            strip_retired_memolatch_events(hooks_map, specs);
             for spec in specs {
                 let cmd = format_hook_command(binary_path, spec.cli_event, harness)?;
                 let new_entry = json!({
@@ -2410,11 +2711,36 @@ fn patch_hooks_json(
                     path.display()
                 )));
             };
+            strip_retired_memolatch_events(hooks_map, specs);
             for spec in specs {
                 let cmd = format_hook_command(binary_path, spec.cli_event, harness)?;
                 let new_entry = json!({
                     "command": cmd,
                     "timeout": spec.timeout,
+                });
+                merge_event_entry(hooks_map, spec.native_event, new_entry);
+            }
+        }
+        HookShape::CopilotCommand => {
+            root_obj
+                .entry("version".to_owned())
+                .or_insert_with(|| json!(1));
+            let hooks_val = root_obj
+                .entry("hooks".to_owned())
+                .or_insert_with(|| JsonValue::Object(Map::new()));
+            let Some(hooks_map) = hooks_val.as_object_mut() else {
+                return Err(MemolatchError::Config(format!(
+                    "harness config '{}' has non-object 'hooks' field",
+                    path.display()
+                )));
+            };
+            strip_retired_memolatch_events(hooks_map, specs);
+            for spec in specs {
+                let cmd = format_hook_command(binary_path, spec.cli_event, harness)?;
+                let new_entry = json!({
+                    "type": "command",
+                    "command": cmd,
+                    "timeoutSec": spec.timeout,
                 });
                 merge_event_entry(hooks_map, spec.native_event, new_entry);
             }
@@ -2449,6 +2775,98 @@ fn patch_hooks_json(
             updated_at: now.to_owned(),
         },
     );
+
+    Ok(())
+}
+
+/// Strips retired dead MemoLatch hook entries (e.g., `UserPromptSubmit`,
+/// `beforeSubmitPrompt`, `userPromptTransformed`, `agentStop`) on reconnect
+/// while preserving any foreign user hooks under those keys.
+fn strip_retired_memolatch_events(
+    hooks_map: &mut Map<String, JsonValue>,
+    active_specs: &[HookSpec<'_>],
+) {
+    for &retired in RETIRED_HOOK_EVENTS {
+        if active_specs.iter().any(|s| s.native_event == retired) {
+            continue;
+        }
+        let Some(arr) = hooks_map.get(retired).and_then(JsonValue::as_array) else {
+            continue;
+        };
+        let (cleaned, changed) = strip_memolatch_from_event_array(arr);
+        if changed {
+            if cleaned.is_empty() {
+                hooks_map.remove(retired);
+            } else {
+                hooks_map.insert(retired.to_owned(), JsonValue::Array(cleaned));
+            }
+        }
+    }
+}
+
+/// Cleans up legacy flat `$COPILOT_HOME/hooks.json` MemoLatch entries when
+/// migrating to `$COPILOT_HOME/hooks/memolatch.json`, preserving any user hooks.
+fn cleanup_legacy_copilot_hooks(
+    env: &OsEnv,
+    copilot_dir: &Path,
+    manifest: &mut ManagedManifest,
+    report: &mut ConnectReport,
+) -> Result<()> {
+    let legacy_path = copilot_dir.join("hooks.json");
+    let recorded_created = manifest
+        .files
+        .iter()
+        .find(|e| e.path == legacy_path && e.kind == ManagedKind::HookConfig)
+        .map(|e| e.created_by_memolatch);
+
+    manifest
+        .files
+        .retain(|e| !(e.path == legacy_path && e.kind == ManagedKind::HookConfig));
+
+    if !legacy_path.exists() {
+        return Ok(());
+    }
+
+    reject_symlink_chain_for_env(env, &legacy_path)?;
+
+    let raw = read_bounded_utf8(&legacy_path, MAX_CONFIG_FILE_BYTES)?;
+    let Ok(mut parsed) = serde_json::from_str::<JsonValue>(&raw) else {
+        report.warnings.push(format!(
+            "skipping malformed legacy Copilot hooks config '{}'",
+            legacy_path.display()
+        ));
+        return Ok(());
+    };
+
+    let Some(root_obj) = parsed.as_object_mut() else {
+        return Ok(());
+    };
+
+    let mut removed_any = false;
+    if let Some(hooks_val) = root_obj.get_mut("hooks")
+        && let Some(hooks_map) = hooks_val.as_object_mut()
+    {
+        removed_any = strip_memolatch_from_hooks_map(hooks_map);
+        if removed_any && hooks_map.is_empty() {
+            root_obj.remove("hooks");
+        }
+    }
+
+    if !removed_any {
+        return Ok(());
+    }
+
+    let only_empty_or_version =
+        root_obj.is_empty() || (root_obj.len() == 1 && root_obj.contains_key("version"));
+
+    if only_empty_or_version && recorded_created != Some(false) {
+        fs::remove_file(&legacy_path)?;
+    } else {
+        let mut rendered = serde_json::to_string_pretty(&parsed)?;
+        rendered.push('\n');
+        atomic_write_file(&legacy_path, rendered.as_bytes())?;
+    }
+    report.files_written.push(legacy_path);
 
     Ok(())
 }
@@ -3559,6 +3977,10 @@ fn check_hindsight_coexistence(env: &OsEnv) -> Option<DoctorCheck> {
     candidates.push(env.home.join(".cursor").join("hooks.json"));
     candidates.push(env.home.join(".qwen").join("settings.json"));
     candidates.push(env.home.join(".copilot").join("hooks.json"));
+    let copilot_legacy = env.copilot_dir().join("hooks.json");
+    if !candidates.contains(&copilot_legacy) {
+        candidates.push(copilot_legacy);
+    }
     candidates.push(env.devin_dir().join("settings.json"));
     let dot_devin_settings = env.home.join(".devin").join("settings.json");
     if !candidates.contains(&dot_devin_settings) {
@@ -3567,12 +3989,16 @@ fn check_hindsight_coexistence(env: &OsEnv) -> Option<DoctorCheck> {
     candidates.push(env.home.join(".factory").join("settings.json"));
     candidates.push(env.grok_dir().join("config.toml"));
 
-    let grok_hooks_dir = env.grok_dir().join("hooks");
-    if let Ok(read_dir) = fs::read_dir(&grok_hooks_dir) {
-        for entry in read_dir.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                candidates.push(p);
+    for hooks_dir in [
+        env.grok_dir().join("hooks"),
+        env.copilot_dir().join("hooks"),
+    ] {
+        if let Ok(read_dir) = fs::read_dir(&hooks_dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    candidates.push(p);
+                }
             }
         }
     }
@@ -3610,6 +4036,200 @@ fn check_hindsight_coexistence(env: &OsEnv) -> Option<DoctorCheck> {
                 .to_owned(),
         ),
     })
+}
+
+fn check_path_visibility(env: &OsEnv) -> DoctorCheck {
+    let is_windows = env.is_windows();
+    let bin_name = if is_windows {
+        "memolatch.exe"
+    } else {
+        "memolatch"
+    };
+    let default_bin_dir = if is_windows {
+        env.local_app_data
+            .clone()
+            .unwrap_or_else(|| env.home.join("AppData").join("Local"))
+            .join("memolatch")
+            .join("bin")
+    } else {
+        env.home.join(".local").join("bin")
+    };
+
+    let path_dirs: Vec<PathBuf> = env
+        .path_env
+        .as_deref()
+        .map(|raw| split_path_entries(raw, is_windows, &env.home))
+        .unwrap_or_default();
+
+    for dir in &path_dirs {
+        let candidate = dir.join(bin_name);
+        if is_file(&candidate) {
+            return DoctorCheck {
+                id: "env.path_visibility".to_owned(),
+                name: "PATH Binary Visibility".to_owned(),
+                status: DoctorStatus::Pass,
+                message: format!("Found `{bin_name}` on PATH at '{}'.", candidate.display()),
+                remediation: None,
+            };
+        }
+    }
+
+    let remediation = if is_windows {
+        "Add %LOCALAPPDATA%\\memolatch\\bin to your User PATH (e.g., setx PATH \"%PATH%;%LOCALAPPDATA%\\memolatch\\bin\") and restart your terminal, or invoke %LOCALAPPDATA%\\memolatch\\bin\\memolatch.exe directly.".to_owned()
+    } else {
+        "Add ~/.local/bin to your shell profile (e.g., export PATH=\"$HOME/.local/bin:$PATH\" in ~/.zshrc or ~/.bashrc) or invoke ~/.local/bin/memolatch directly.".to_owned()
+    };
+
+    DoctorCheck {
+        id: "env.path_visibility".to_owned(),
+        name: "PATH Binary Visibility".to_owned(),
+        status: DoctorStatus::Warn,
+        message: format!(
+            "`{bin_name}` was not found in any PATH directory (default install dir '{}'); non-interactive agent subshells may fail to resolve bare `memolatch`.",
+            default_bin_dir.display()
+        ),
+        remediation: Some(remediation),
+    }
+}
+
+fn check_claude_auto_memory_coexistence(env: &OsEnv) -> DoctorCheck {
+    let mut memory_md_files = Vec::new();
+    let mut explicitly_enabled_in = Vec::new();
+    let mut explicitly_disabled_all = true;
+    let mut saw_settings = false;
+
+    for claude_dir in env.claude_config_dirs() {
+        if !is_dir(&claude_dir) {
+            continue;
+        }
+        let settings_path = claude_dir.join("settings.json");
+        if is_file(&settings_path)
+            && let Ok(raw) = read_bounded_utf8(&settings_path, MAX_CONFIG_FILE_BYTES)
+            && let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw)
+            && let Some(obj) = parsed.as_object()
+        {
+            saw_settings = true;
+            match obj.get("autoMemoryEnabled").and_then(JsonValue::as_bool) {
+                Some(false) => {}
+                Some(true) => {
+                    explicitly_disabled_all = false;
+                    explicitly_enabled_in.push(settings_path.display().to_string());
+                }
+                None => {
+                    explicitly_disabled_all = false;
+                }
+            }
+        } else {
+            explicitly_disabled_all = false;
+        }
+
+        let projects_dir = claude_dir.join("projects");
+        if let Ok(read_dir) = fs::read_dir(&projects_dir) {
+            for entry in read_dir.flatten() {
+                let candidate = entry.path().join("memory").join("MEMORY.md");
+                if is_file(&candidate) {
+                    memory_md_files.push(candidate.display().to_string());
+                }
+            }
+        }
+    }
+
+    memory_md_files.sort();
+    memory_md_files.dedup();
+    explicitly_enabled_in.sort();
+    explicitly_enabled_in.dedup();
+
+    if saw_settings && explicitly_disabled_all {
+        let note = if memory_md_files.is_empty() {
+            "Claude Code built-in auto-memory is disabled (`autoMemoryEnabled: false`).".to_owned()
+        } else {
+            format!(
+                "Claude Code built-in auto-memory is disabled (`autoMemoryEnabled: false`); {} existing MEMORY.md file(s) remain on disk.",
+                memory_md_files.len()
+            )
+        };
+        return DoctorCheck {
+            id: "coexistence.claude_auto_memory".to_owned(),
+            name: "Claude Code Auto-Memory Coexistence".to_owned(),
+            status: DoctorStatus::Pass,
+            message: note,
+            remediation: None,
+        };
+    }
+
+    if !memory_md_files.is_empty() || !explicitly_enabled_in.is_empty() {
+        let mut details = Vec::new();
+        if !memory_md_files.is_empty() {
+            details.push(format!(
+                "{} project MEMORY.md file(s)",
+                memory_md_files.len()
+            ));
+        }
+        if !explicitly_enabled_in.is_empty() {
+            details.push(format!(
+                "autoMemoryEnabled=true in {}",
+                explicitly_enabled_in.join(", ")
+            ));
+        }
+        return DoctorCheck {
+            id: "coexistence.claude_auto_memory".to_owned(),
+            name: "Claude Code Auto-Memory Coexistence".to_owned(),
+            status: DoctorStatus::Warn,
+            message: format!(
+                "Claude Code built-in auto-memory is active alongside MemoLatch ({}). Both coexist safely: Claude auto-memory stays Claude-only while MemoLatch shares verified rules across all coding agents.",
+                details.join(" and ")
+            ),
+            remediation: Some(
+                "Optional: keep both, or set `\"autoMemoryEnabled\": false` in ~/.claude/settings.json if you prefer MemoLatch as the single memory store."
+                    .to_owned(),
+            ),
+        };
+    }
+
+    DoctorCheck {
+        id: "coexistence.claude_auto_memory".to_owned(),
+        name: "Claude Code Auto-Memory Coexistence".to_owned(),
+        status: DoctorStatus::Pass,
+        message: "Claude Code settings do not disable built-in auto-memory (default enabled, no MEMORY.md files found yet). MemoLatch coexists safely alongside it; set `\"autoMemoryEnabled\": false` in ~/.claude/settings.json if you prefer MemoLatch exclusively.".to_owned(),
+        remediation: None,
+    }
+}
+
+fn check_codex_memory_coexistence(env: &OsEnv) -> DoctorCheck {
+    let mut found_dirs = Vec::new();
+    for codex_home in env.codex_homes() {
+        let memories_dir = codex_home.join("memories");
+        if is_dir(&memories_dir) {
+            found_dirs.push(memories_dir.display().to_string());
+        }
+    }
+    found_dirs.sort();
+    found_dirs.dedup();
+
+    if found_dirs.is_empty() {
+        return DoctorCheck {
+            id: "coexistence.codex_memory".to_owned(),
+            name: "Codex Built-In Memory Coexistence".to_owned(),
+            status: DoctorStatus::Pass,
+            message: "No Codex built-in memories directory (~/.codex/memories/) detected."
+                .to_owned(),
+            remediation: None,
+        };
+    }
+
+    DoctorCheck {
+        id: "coexistence.codex_memory".to_owned(),
+        name: "Codex Built-In Memory Coexistence".to_owned(),
+        status: DoctorStatus::Warn,
+        message: format!(
+            "Codex built-in memory directory detected at {}. Codex memories stay Codex-only while MemoLatch shares verified rules across all coding agents; both coexist safely.",
+            found_dirs.join(", ")
+        ),
+        remediation: Some(
+            "Keep both if desired, or save reusable cross-agent rules in MemoLatch via `memolatch save --lane decision --text \"...\"`."
+                .to_owned(),
+        ),
+    }
 }
 
 fn check_container_vault_mount(env: &OsEnv, vault_root: &Path) -> DoctorCheck {
@@ -3660,6 +4280,49 @@ fn check_container_vault_mount(env: &OsEnv, vault_root: &Path) -> DoctorCheck {
 // ---------------------------------------------------------------------------
 // Low-level utility helpers (zero `.unwrap()` / `.expect()`)
 // ---------------------------------------------------------------------------
+
+/// Returns `true` when `path` is a readable JSON file containing at least one
+/// MemoLatch hook command.
+pub(crate) fn file_contains_memolatch_hook(path: &Path) -> bool {
+    if !is_file(path) {
+        return false;
+    }
+    let Ok(raw) = read_bounded_utf8(path, MAX_CONFIG_FILE_BYTES) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<JsonValue>(&raw) else {
+        return false;
+    };
+    let mut cmds = Vec::new();
+    collect_memolatch_hook_commands(&parsed, &mut cmds);
+    !cmds.is_empty()
+}
+
+fn split_path_entries(raw: &str, is_windows: bool, home: &Path) -> Vec<PathBuf> {
+    let sep = if is_windows { ';' } else { ':' };
+    let mut out = Vec::new();
+    for part in raw.split(sep) {
+        let mut trimmed = part.trim();
+        if is_windows && trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            trimmed = &trimmed[1..trimmed.len() - 1];
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            home.join(rest)
+        } else if trimmed == "~" {
+            home.to_path_buf()
+        } else {
+            PathBuf::from(trimmed)
+        };
+        out.push(expanded);
+    }
+    out
+}
 
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
@@ -3774,6 +4437,13 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
 fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !list.contains(&candidate) {
         list.push(candidate);
+    }
+}
+
+fn push_unique_string(list: &mut Vec<String>, candidate: &Path) {
+    let rendered = candidate.to_string_lossy().into_owned();
+    if !list.contains(&rendered) {
+        list.push(rendered);
     }
 }
 

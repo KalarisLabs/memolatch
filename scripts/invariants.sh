@@ -102,7 +102,9 @@ if [[ -n "$UNSAFE_HITS" ]]; then
 fi
 
 # 3. Verify universal SKILL.md stays within Codex startup budget (description <= 160 chars, < 110 lines)
+#    and stays byte-identical to crates/memolatch-core/assets/SKILL.md for `cargo package`.
 SKILL_FILE="skills/memolatch/SKILL.md"
+EMBEDDED_SKILL_FILE="crates/memolatch-core/assets/SKILL.md"
 if [[ ! -f "$SKILL_FILE" ]]; then
   echo "ERROR: Missing canonical skill file: $SKILL_FILE" >&2
   FAILED=1
@@ -136,6 +138,14 @@ PY
     echo "ERROR: $SKILL_FILE frontmatter description length is $DESC_LEN (must be 1..=160 chars)" >&2
     FAILED=1
   fi
+
+  if [[ ! -f "$EMBEDDED_SKILL_FILE" ]]; then
+    echo "ERROR: Missing crate-local embedded skill copy: $EMBEDDED_SKILL_FILE" >&2
+    FAILED=1
+  elif ! cmp -s "$SKILL_FILE" "$EMBEDDED_SKILL_FILE"; then
+    echo "ERROR: $EMBEDDED_SKILL_FILE drifted from $SKILL_FILE; copy it byte-identically." >&2
+    FAILED=1
+  fi
 fi
 
 if [[ "$FAILED" -ne 0 ]]; then
@@ -143,4 +153,4 @@ if [[ "$FAILED" -ne 0 ]]; then
   exit 1
 fi
 
-echo "OK: All MemoLatch invariants passed (0 banned crates, 0 unsafe blocks, SKILL.md within budget)."
+echo "OK: All MemoLatch invariants passed (0 banned crates, 0 unsafe blocks, SKILL.md within budget and synced)."

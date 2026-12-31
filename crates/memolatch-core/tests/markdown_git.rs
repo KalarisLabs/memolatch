@@ -1296,3 +1296,113 @@ fn yaml_frontmatter_roundtrip_quotes_braces_tags_and_embedded_anchors() {
         ]))
     );
 }
+
+#[test]
+fn parse_and_render_preserve_trailing_h2_headings_plain_paragraphs_and_fences() {
+    use memolatch_core::markdown::{
+        render_vault_markdown_with_notes, render_vault_markdown_with_preamble,
+    };
+
+    let meta = VaultFrontmatterMeta {
+        schema_version: 1,
+        scope: Some(Scope::Global),
+        file_kind: Some("decisions".to_owned()),
+        lane: Some(Lane::B),
+        ..VaultFrontmatterMeta::default()
+    };
+    let entry = sample_entry(
+        "mem_01JTRAILING0000000000001",
+        Lane::B,
+        EntryKind::Decision,
+        EntryStatus::Active,
+        "2026-12-24T10:00:00Z",
+        "Existing structured decision",
+        "Keep human edits lossless.",
+    );
+
+    // 1. Trailing `## Heading` + paragraph + fenced code block after an entry round-trips verbatim.
+    let trailing = concat!(
+        "## Scratchpad Notes\n",
+        "\n",
+        "Human paragraph added at the bottom of the Obsidian note.\n",
+        "\n",
+        "```markdown\n",
+        "### Heading inside trailing code fence must stay verbatim\n",
+        "```\n",
+        "\n",
+        "Follow-up reminder linked to [[INDEX]]."
+    );
+    let rendered = render_vault_markdown_with_notes(
+        &meta,
+        "Global Decisions",
+        "Intro preamble above entries.",
+        trailing,
+        std::slice::from_ref(&entry),
+    );
+    let parsed = parse_vault_markdown(&rendered).expect("parse trailing h2 doc");
+    assert_eq!(parsed.heading.as_deref(), Some("Global Decisions"));
+    assert_eq!(parsed.preamble, "Intro preamble above entries.");
+    assert_eq!(parsed.sections.len(), 1);
+    assert_eq!(parsed.trailing_notes, trailing);
+    assert!(parsed.wikilinks.contains(&"INDEX".to_owned()));
+
+    // 2. Plain paragraph added directly after `<!-- /ml:entry -->` without any heading is preserved!
+    let base_rendered = render_vault_markdown_with_preamble(
+        &meta,
+        "Global Decisions",
+        "",
+        std::slice::from_ref(&entry),
+    );
+    let with_plain_para =
+        format!("{base_rendered}\nPlain freehand paragraph written right after an entry.\n");
+    let parsed_plain = parse_vault_markdown(&with_plain_para).expect("parse plain trailing para");
+    assert_eq!(parsed_plain.sections.len(), 1);
+    assert_eq!(
+        parsed_plain.trailing_notes,
+        "Plain freehand paragraph written right after an entry."
+    );
+    let rerendered_plain = render_vault_markdown_with_notes(
+        &meta,
+        "Global Decisions",
+        &parsed_plain.preamble,
+        &parsed_plain.trailing_notes,
+        std::slice::from_ref(&entry),
+    );
+    let reparsed_plain =
+        parse_vault_markdown(&rerendered_plain).expect("reparse plain trailing para");
+    assert_eq!(reparsed_plain.trailing_notes, parsed_plain.trailing_notes);
+
+    // 3. `### Freehand` followed by `## Trailing` preserves BOTH the freehand section and the trailing notes.
+    let mixed = format!(
+        "{base_rendered}\n### Freehand rule\n\nRule body.\n\n## Trailing Archive\n\nArchived paragraph.\n"
+    );
+    let parsed_mixed = parse_vault_markdown(&mixed).expect("parse mixed freehand + trailing");
+    assert_eq!(parsed_mixed.sections.len(), 2);
+    assert!(matches!(
+        &parsed_mixed.sections[1],
+        ParsedSection::HumanFreehand { title, body } if title == "Freehand rule" && body == "Rule body."
+    ));
+    assert_eq!(
+        parsed_mixed.trailing_notes,
+        "## Trailing Archive\n\nArchived paragraph."
+    );
+
+    // 4. Documents without trailing text (or with whitespace-only trailing notes/preamble)
+    //    keep empty `trailing_notes` and stay strictly idempotent with `render_vault_markdown_with_preamble`.
+    let clean_parsed = parse_vault_markdown(&base_rendered).expect("parse clean doc");
+    assert_eq!(clean_parsed.trailing_notes, "");
+    assert_eq!(
+        render_vault_markdown_with_notes(
+            &meta,
+            "Global Decisions",
+            "",
+            "",
+            std::slice::from_ref(&entry),
+        ),
+        base_rendered
+    );
+    assert_eq!(
+        render_vault_markdown_with_notes(&meta, "Global Decisions", "   \n\t ", "   \n", &[entry]),
+        base_rendered
+    );
+}
